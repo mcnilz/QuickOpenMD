@@ -1,0 +1,956 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import type { DocumentView, DropChoice } from "../src/App";
+
+async function serveViewer(
+  page: Page,
+  selections: Array<DocumentView | null>,
+  associationActions: string[] = [],
+  navigation: {
+    links?: Record<string, DocumentView | "newWindow">;
+    back?: DocumentView[];
+    drops?: { choice: DropChoice; view: DocumentView }[];
+  } = {},
+) {
+  const externalRequests: string[] = [];
+  const index = readFileSync(new URL("../dist/index.html", import.meta.url), "utf8");
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://viewer.test") {
+      externalRequests.push(url.href);
+      return route.abort();
+    }
+    if (url.pathname === "/") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: index.replace("<head>", '<head><script type="module" src="/__test/bootstrap.js"></script>'),
+      });
+    }
+    if (url.pathname === "/__test/bootstrap.js") {
+      return route.fulfill({
+        contentType: "text/javascript",
+        body: `
+          import { mockIPC, mockWindows } from "/__test/tauri-mocks.js";
+          mockWindows("main");
+          const selections = ${JSON.stringify(selections)};
+          const associationActions = ${JSON.stringify(associationActions)};
+          const navigation = ${JSON.stringify(navigation)};
+          const readingPositions = [];
+          let publish;
+          mockIPC((command, args) => {
+            if (command === "subscribe_to_documents") {
+              publish = (view) => args.channel.onmessage(view);
+              publish({ document: null, error: null });
+            } else if (command === "choose_markdown") {
+              const selection = selections.shift();
+              if (selection) publish(selection);
+            } else if (command === "open_markdown_link") {
+              const target = navigation.links?.[args.path];
+              if (args.target.window === "newWindow" && target === "newWindow") window.recordNewWindow(args.path);
+              else if (args.target.window === "currentWindow" && target && target !== "newWindow") {
+                if (!target.error) readingPositions.push(args.target.position);
+                publish(target);
+              }
+              else throw new Error("Unexpected link activation");
+            } else if (command === "go_back") {
+              const previous = navigation.back?.shift();
+              if (previous?.document) {
+                const position = readingPositions.pop();
+                publish({ ...previous, document: { ...previous.document, position } });
+              }
+            } else if (command === "resolve_drop") {
+              const next = navigation.drops?.shift();
+              if (!next || next.choice !== args.choice) throw new Error("Unexpected drop choice");
+              publish(next.view);
+            } else if (command === "set_file_associations") {
+              if (args.action !== associationActions.shift()) throw new Error("Unexpected registration action");
+            } else if (command === "plugin:window|set_title") {
+              document.title = args.value;
+            } else {
+              throw new Error("Unexpected Tauri command " + command);
+            }
+          });
+          window.addEventListener("test-refresh", (event) => publish(event.detail));
+        `,
+      });
+    }
+    if (url.pathname === "/__test/tauri-mocks.js") {
+      return route.fulfill({ path: fileURLToPath(import.meta.resolve("@tauri-apps/api/mocks")) });
+    }
+    return route.fulfill({ path: fileURLToPath(new URL(`../dist${url.pathname}`, import.meta.url)) });
+  });
+  return externalRequests;
+}
+
+async function selectContextMenuAction(page: Page, name = "Open File") {
+  await page.getByRole("main").click({ button: "right", position: { x: 20, y: 20 } });
+  await page.getByRole("button", { name }).click();
+}
+
+test("reads the packaged third-party licenses offline from the context menu", async ({ page }) => {
+  const externalRequests = await serveViewer(page, []);
+  await page.goto("/");
+
+  await selectContextMenuAction(page, "Third-Party Licenses");
+  const dialog = page.getByRole("dialog", { name: "Third-Party Licenses" });
+  const notices = dialog.getByRole("region", { name: "License notices and source code" });
+  await expect(notices).toContainText("WebView2 Loader");
+  expect(await notices.textContent()).toBe(
+    readFileSync(new URL("../dist/THIRD-PARTY-NOTICES.txt", import.meta.url), "utf8"),
+  );
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  await page.getByRole("main").click({ position: { x: 20, y: 20 } });
+  await page.keyboard.press("Shift+F10");
+  await page.getByRole("button", { name: "Third-Party Licenses" }).press("Enter");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+  expect(externalRequests).toEqual([]);
+});
+
+async function copyMermaidPassage(page: Page) {
+  await page.getByRole("main").evaluate((reader) => {
+    const heading = reader.querySelector("h1")!.firstChild!;
+    const paragraph = reader.querySelector("article > p")!.firstChild!;
+    window.getSelection()!.setBaseAndExtent(heading, 0, paragraph, paragraph.textContent!.length);
+  });
+  await page.keyboard.press("Control+c");
+}
+
+test("copies selected headings, links, lists, and code as Markdown with Ctrl+C", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const text = "# Read this\n\n- A **bold** [link](https://example.com)\n\n```js\nlet value = 1;\n```\n\nOutside the selection";
+  await serveViewer(page, [{ document: { id: 1, name: "Copy.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  await page.getByRole("heading", { name: "Read this" }).evaluate((heading) => {
+    const selection = window.getSelection()!;
+    const code = heading.parentElement!.querySelector("pre code")!;
+    selection.setBaseAndExtent(heading.firstChild!, 0, code.firstChild!, code.textContent!.length - 1);
+  });
+  await page.keyboard.press("Control+c");
+
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(
+    "# Read this\n\n- A **bold** [link](https://example.com)\n\n```js\nlet value = 1;\n```",
+  );
+});
+
+test("copies the same partial selection using Ctrl+Insert and the Copy menu item", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const text = "Before **[a selected detail](other.md)** after.";
+  await serveViewer(page, [{ document: { id: 1, name: "Copy.md", text }, error: null }]);
+  await page.goto("/");
+
+  const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  const clearClipboard = () => page.evaluate(() => navigator.clipboard.writeText("previous clipboard content"));
+  const copy = page.getByRole("button", { name: "Copy", exact: true });
+
+  await page.getByRole("heading", { name: "Open a Markdown file" }).evaluate((heading) => {
+    window.getSelection()!.selectAllChildren(heading);
+  });
+  await clearClipboard();
+  await page.keyboard.press("Control+c");
+  expect(await readClipboard()).toBe("previous clipboard content");
+  await selectContextMenuAction(page);
+
+  await clearClipboard();
+  await page.keyboard.press("Control+c");
+  expect(await readClipboard()).toBe("previous clipboard content");
+  await page.getByRole("main").click({ button: "right" });
+  await expect(page.getByRole("button", { name: "Open File" })).toBeVisible();
+  await expect(copy).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  const link = page.getByRole("link", { name: "a selected detail" });
+  await link.evaluate((element) => {
+    const text = element.firstChild!;
+    window.getSelection()!.setBaseAndExtent(text, 10, text, 2);
+  });
+  const expected = "**[selected](other.md)**";
+  await page.keyboard.press("Control+Insert");
+  await expect.poll(readClipboard).toBe(expected);
+
+  await clearClipboard();
+  await link.click({ button: "right" });
+  await expect(copy).toBeVisible();
+  await copy.click();
+  await expect.poll(readClipboard).toBe(expected);
+});
+
+test("keeps the number and checked state when copying individual list items", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const text = "4. First item\n5. Second item\n\n- [x] Completed task";
+  await serveViewer(page, [{ document: { id: 1, name: "Lists.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  for (const [label, expected] of [["Second item", "5. Second item"], ["Completed task", "- [x] Completed task"]]) {
+    await page.getByText(label, { exact: true }).evaluate((item) => {
+      const text = item.lastChild!;
+      window.getSelection()!.setBaseAndExtent(text, 0, text, text.textContent!.length);
+    });
+    await page.keyboard.press("Control+c");
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  }
+});
+
+test("copies a selected passage with a Mermaid diagram as Markdown", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const text = "# Start\n\n```mermaid\nflowchart LR\nA[Start] --> B[End]\n```\n\nEnd of passage";
+  await serveViewer(page, [{ document: { id: 1, name: "Diagram.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("region", { name: "Mermaid diagram" })).toBeVisible();
+
+  await copyMermaidPassage(page);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+});
+
+test("opens a Markdown document from the context menu and shows its title", async ({ page }) => {
+  await serveViewer(page, [{
+    document: { id: 1, name: "Hello 世界.md", text: "# Hello world\n\n- [x] Read" },
+    error: null,
+  }]);
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.getByRole("banner")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Open File" })).toHaveCount(0);
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Hello world" })).toBeVisible();
+  await expect(page).toHaveTitle("Hello 世界.md");
+  await expect(page.getByRole("banner")).toHaveCount(0);
+  await expect(page.getByRole("checkbox")).toBeChecked();
+});
+
+test("shows a skill header as readable metadata above the Markdown body", async ({ page }) => {
+  const description = "Verify and improve human understanding of implemented software through an interactive, " +
+    "evidence-based interview. Use after AI-assisted implementation or code review, before handoff, or " +
+    "retrospectively for an existing story, task, PR, commit, branch, feature or module. Reuse existing " +
+    "implementation or review context to avoid redundant analysis; investigate the repository only where " +
+    "needed. Treat weak answers as possible signals of unclear code, excessive architectural complexity, " +
+    "inadequate documentation, ambiguous questions or knowledge gaps. Collaboratively propose targeted " +
+    "refactoring or concise visual documentation, and recheck understanding. Not a substitute for code " +
+    "review or a personnel assessment.";
+  const text = [
+    "---", "name: comprehension-check", `description: ${description}`, "metadata:", '  version: "1.0.0"',
+    "  revision: 0011", "disable-model-invocation: true", "---", "", "# Comprehension Check", "",
+    "Read the implementation.",
+  ].join("\r\n");
+  await serveViewer(page, [{ document: { id: 1, name: "SKILL.md", text }, error: null }]);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const metadata = page.getByRole("region", { name: "Document metadata" });
+  await expect(metadata).toHaveCount(1);
+  await expect(metadata.getByText("comprehension-check", { exact: true })).toBeVisible();
+  const descriptionValue = metadata.getByText(description, { exact: true });
+  await expect(descriptionValue).toBeVisible();
+  expect(await descriptionValue.evaluate((element) => element.getClientRects().length)).toBeGreaterThan(1);
+  expect(await metadata.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
+  await expect(metadata.getByText("metadata", { exact: true })).toBeVisible();
+  await expect(metadata.getByText("version", { exact: true })).toBeVisible();
+  await expect(metadata.getByText("1.0.0", { exact: true })).toBeVisible();
+  await expect(metadata.getByText("0011", { exact: true })).toBeVisible();
+  await expect(metadata.getByText("disable-model-invocation", { exact: true })).toBeVisible();
+  await expect(metadata.getByText("true", { exact: true })).toBeVisible();
+
+  const body = page.getByRole("heading", { name: "Comprehension Check" });
+  await expect(body).toBeVisible();
+  const metadataBounds = await metadata.boundingBox();
+  const bodyBounds = await body.boundingBox();
+  expect(metadataBounds!.y + metadataBounds!.height).toBeLessThanOrEqual(bodyBounds!.y);
+  await expect(page.getByText("Read the implementation.")).toBeVisible();
+  await expect(page.getByRole("separator")).toHaveCount(0);
+});
+
+test("shows the values referenced by YAML aliases in the metadata block", async ({ page }) => {
+  const text = [
+    "---", "summary: &summary A shared description", "description: *summary", "defaults: &details",
+    "  version: 1.0.0", "  self: *details", "metadata: *details", "---", "", "# Skill",
+  ].join("\n");
+  await serveViewer(page, [{ document: { id: 1, name: "SKILL.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const metadata = page.getByRole("region", { name: "Document metadata" });
+  await expect(metadata.getByText("A shared description", { exact: true })).toHaveCount(2);
+  await expect(metadata.getByText("version", { exact: true })).toHaveCount(2);
+  await expect(metadata.getByText("1.0.0", { exact: true })).toHaveCount(2);
+  await expect(metadata.getByText("Circular reference", { exact: true })).toHaveCount(2);
+  await expect(page.getByRole("heading", { name: "Skill" })).toBeVisible();
+});
+
+test("falls back to Markdown for invalid or unclosed frontmatter and keeps separators in the body", async ({ page }) => {
+  const documents = [
+    { name: "Invalid.md", text: "---\ndescription: [unfinished\n---\n\n# Invalid header" },
+    { name: "Unknown alias.md", text: "---\ndescription: *missing\n---\n\n# Unknown alias" },
+    { name: "Unclosed.md", text: "---\ndescription: unfinished\n\n# Unclosed header" },
+    { name: "Separators.md", text: "# Ordinary Markdown\n\n---\n\nname: still Markdown\n\n---\n" },
+  ];
+  await serveViewer(page, documents.map((document, id) => ({ document: { ...document, id: id + 1 }, error: null })));
+  await page.goto("/");
+
+  const metadata = page.getByRole("region", { name: "Document metadata" });
+  const separators = page.getByRole("separator");
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Invalid header" })).toBeVisible();
+  await expect(page.getByText("description: [unfinished", { exact: true })).toBeVisible();
+  await expect(metadata).toHaveCount(0);
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Unknown alias" })).toBeVisible();
+  await expect(page.getByText("description: *missing", { exact: true })).toBeVisible();
+  await expect(metadata).toHaveCount(0);
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Unclosed header" })).toBeVisible();
+  await expect(separators).toHaveCount(1);
+  await expect(metadata).toHaveCount(0);
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Ordinary Markdown" })).toBeVisible();
+  await expect(separators).toHaveCount(2);
+  await expect(metadata).toHaveCount(0);
+});
+
+test("opens relative Markdown links in the reader by click or keyboard", async ({ page }) => {
+  const source = { id: 1, name: "Overview.md", text: "# Overview\n\n[Continue](Notes/Caf%C3%A9%20notes.markdown)" };
+  const target = { id: 2, name: "Café notes.markdown", text: "# Destination\n\n[Missing](Missing.md)" };
+  await serveViewer(page, [{ document: source, error: null }, { document: source, error: null }], [], {
+    links: {
+      "Notes/Café notes.markdown": { document: target, error: null },
+      "Missing.md": { document: target, error: "Missing.md – The file was not found." },
+    },
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await page.getByRole("link", { name: "Continue" }).click();
+  await expect(page.getByRole("heading", { name: "Destination" })).toBeVisible();
+  await expect(page).toHaveTitle(target.name);
+  await expect(page).toHaveURL("/");
+
+  await page.getByRole("link", { name: "Missing" }).press("Enter");
+  await expect(page.getByRole("alert")).toHaveText("Missing.md – The file was not found.");
+  await expect(page.getByRole("heading", { name: "Destination" })).toBeVisible();
+
+  await page.keyboard.press("Control+o");
+  await page.getByRole("link", { name: "Continue" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Destination" })).toBeVisible();
+});
+
+test("middle-click opens a Markdown link in a new window without leaving the reader", async ({ page }) => {
+  const source = { id: 1, name: "Overview.md", text: "# Overview\n\n[Continue](Destination.md)" };
+  const newWindows: string[] = [];
+  await page.exposeFunction("recordNewWindow", (path: string) => newWindows.push(path));
+  await serveViewer(page, [{ document: source, error: null }], [], { links: { "Destination.md": "newWindow" } });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await page.getByRole("link", { name: "Continue" }).click({ button: "middle" });
+
+  await expect.poll(() => newWindows).toEqual(["Destination.md"]);
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect(page).toHaveURL("/");
+});
+
+test("goes back with the keyboard and mouse and restores the reading position", async ({ page }) => {
+  const paragraphs = "\n\nParagraph".repeat(40);
+  const source = { id: 1, name: "Overview.md", text: `# Overview${paragraphs}\n\n[Continue](Intermediate.md)${paragraphs}` };
+  const intermediate = { id: 2, name: "Intermediate.md", text: "# Intermediate\n\n[Go to the end](End.md)" };
+  const target = { id: 3, name: "End.md", text: "# End" };
+  const originalPosition = 1400;
+  await serveViewer(page, [{ document: source, error: null }], [], {
+    links: {
+      "Intermediate.md": { document: intermediate, error: null },
+      "End.md": { document: target, error: null },
+    },
+    back: [{ document: { ...intermediate, id: 4 }, error: null }, { document: { ...source, id: 5 }, error: null }],
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const reader = page.getByRole("main");
+  const position = () => reader.evaluate((element) => element.scrollTop);
+  const link = page.getByRole("link", { name: "Continue" });
+  await link.scrollIntoViewIfNeeded();
+  await reader.evaluate((element, top) => { element.scrollTop = top; }, originalPosition);
+  expect(await position()).toBe(originalPosition);
+  await link.click();
+  await page.getByRole("link", { name: "Go to the end" }).click();
+  await expect(page.getByRole("heading", { name: "End" })).toBeVisible();
+
+  await page.keyboard.press("Alt+ArrowLeft");
+  await expect(page.getByRole("heading", { name: "Intermediate" })).toBeVisible();
+
+  const input = await page.context().newCDPSession(page);
+  await input.send("Input.dispatchMouseEvent", { type: "mousePressed", x: 100, y: 100, button: "back", buttons: 8, clickCount: 1 });
+  await input.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 100, y: 100, button: "back", buttons: 0, clickCount: 1 });
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect.poll(position).toBe(originalPosition);
+  await expect(page).toHaveURL("/");
+});
+
+test("goes back to the same section when a preceding Mermaid diagram changes height", async ({ page }) => {
+  const steps = Array.from({ length: 14 }, (_, index) => `N${index}`).join(" --> ");
+  const source = {
+    id: 1,
+    name: "Overview.md",
+    text: `# Overview\n\n\`\`\`mermaid\nflowchart TD\n${steps}\n\`\`\`\n\n## Continue reading here\n\n[Continue](Destination.md)${"\n\nParagraph".repeat(30)}`,
+  };
+  const target = { id: 2, name: "Destination.md", text: "# Destination" };
+  await serveViewer(page, [{ document: source, error: null }], [], {
+    links: { "Destination.md": { document: target, error: null } },
+    back: [{ document: { ...source, id: 3 }, error: null }],
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const slider = page.getByRole("slider");
+  const section = page.getByRole("heading", { name: "Continue reading here" });
+  await slider.press("End");
+  await expect(slider).toHaveValue("200");
+  await section.evaluate((element) => element.scrollIntoView());
+  const sectionTop = () => section.evaluate((element) =>
+    element.getBoundingClientRect().top - element.closest("main")!.getBoundingClientRect().top,
+  );
+  const originalTop = await sectionTop();
+  await page.getByRole("link", { name: "Continue" }).click();
+  await expect(page.getByRole("heading", { name: "Destination", exact: true })).toBeVisible();
+
+  await page.keyboard.press("Alt+ArrowLeft");
+  await expect(page.getByRole("button", { name: "Fit to Width" })).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(sectionTop).toBeCloseTo(originalTop, 0);
+});
+
+test("registers and removes Markdown file associations from the context menu", async ({ page }) => {
+  await serveViewer(page, [], ["register", "remove"]);
+  await page.goto("/");
+
+  await selectContextMenuAction(page, "Register File Associations");
+  await expect(page.getByRole("status")).toHaveText("QuickOpenMD is registered for .md and .markdown.");
+
+  await selectContextMenuAction(page, "Remove File Associations");
+  await expect(page.getByRole("status")).toHaveText("File associations for .md and .markdown were removed.");
+});
+
+test("keeps the document after cancellation and a read error, and opens an empty file", async ({ page }) => {
+  const document = { id: 1, name: "First document.md", text: "# Original content" };
+  await serveViewer(page, [
+    { document, error: null },
+    null,
+    { document, error: "Missing.md – The file was not found." },
+    { document: { id: 4, name: "Empty.markdown", text: "" }, error: null },
+  ]);
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Open a Markdown file" })).toBeVisible();
+  await page.keyboard.press("Control+o");
+  await expect(page.getByRole("heading", { name: "Original content" })).toBeVisible();
+
+  await selectContextMenuAction(page);
+  await expect(page).toHaveTitle(document.name);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("alert")).toHaveText("Missing.md – The file was not found.");
+  await expect(page.getByRole("heading", { name: "Original content" })).toBeVisible();
+  await expect(page).toHaveTitle(document.name);
+
+  await selectContextMenuAction(page);
+  await expect(page).toHaveTitle("Empty.markdown");
+  await expect(page.getByRole("article")).toBeEmpty();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("offers English choices when a Markdown file is dropped into an occupied window", async ({ page }) => {
+  const original = { document: { id: 1, name: "Original.md", text: "# Original document" }, error: null };
+  const dropped = { document: { id: 2, name: "Dropped.md", text: "# Dropped document" }, error: null };
+  await serveViewer(page, [original], [], { drops: [
+    { choice: "cancel", view: original },
+    { choice: "newWindow", view: original },
+    { choice: "replace", view: dropped },
+  ] });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Open a Markdown file" })).toBeVisible();
+  await page.keyboard.press("Control+o");
+  await expect(page.getByRole("heading", { name: "Original document" })).toBeVisible();
+
+  const dialog = page.getByRole("dialog", { name: "Where should the file open?" });
+  for (const [choice, heading] of [
+    ["Cancel", "Original document"],
+    ["Open in New Window", "Original document"],
+    ["Replace", "Dropped document"],
+  ]) {
+    await page.evaluate((view) => {
+      window.dispatchEvent(new CustomEvent("test-refresh", { detail: view }));
+    }, { ...original, droppedFile: dropped.document.name });
+    await expect(dialog).toHaveAccessibleDescription("Dropped.md");
+    await dialog.getByRole("button", { name: choice, exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+  }
+});
+
+test("renders local Mermaid diagrams and keeps wide diagrams and broken source reachable", async ({ page }) => {
+  const name = "Markdown sample 世界.md";
+  const document = { id: 1, name, text: readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8") };
+  const corrected = { ...document, id: 2, text: document.text.replace("  A --> [", "  A --> B[Repaired block]") };
+  const externalRequests = await serveViewer(page, [{ document, error: null }, { document: corrected, error: null }]);
+  await page.setViewportSize({ width: 440, height: 720 });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  await expect(page.getByRole("region", { name: "Table", exact: true }).getByRole("table")).toBeVisible();
+  await expect(page.getByText('const greeting = "Hello, 世界";')).toBeVisible();
+  await expect(page.getByRole("button", { name: "Raw HTML should not appear" })).toHaveCount(0);
+  await expect(page.getByText("Text after the diagrams stays visible.")).toBeVisible();
+
+  const diagrams = page.getByRole("region", { name: "Mermaid diagram" });
+  await expect(diagrams.locator("svg")).toHaveCount(2);
+  const flowchart = diagrams.filter({ hasText: "Check the selected local Markdown file" });
+  await expect(flowchart.getByText("Document handoff from Windows File Explorer")).toBeVisible();
+  await expect(flowchart.getByText("pass the full file path to the running QuickOpenMD app on Windows")).toBeVisible();
+  await expect(diagrams.nth(1).locator("svg")).toContainText(/Windows File Explorer\s*and\s*file associations/);
+  const clippedLabels = await diagrams.locator("svg").evaluateAll((svgs) => svgs.flatMap((svg) => {
+    const bounds = svg.getBoundingClientRect();
+    return Array.from(svg.querySelectorAll("text, foreignObject")).flatMap((label) => {
+      const rect = label.getBoundingClientRect();
+      const clipped = rect.left < bounds.left - 1 || rect.top < bounds.top - 1 ||
+        rect.right > bounds.right + 1 || rect.bottom > bounds.bottom + 1;
+      return clipped ? [label.textContent] : [];
+    });
+  }));
+  expect(clippedLabels).toEqual([]);
+
+  await page.getByRole("slider").first().press("ArrowRight");
+  await flowchart.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => flowchart.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  const rightEdge = await flowchart.evaluate((element) => {
+    element.scrollLeft = element.scrollWidth;
+    const viewport = element.getBoundingClientRect();
+    const svg = element.querySelector("svg")!.getBoundingClientRect();
+    return { scrolled: element.scrollLeft, reachable: svg.right <= viewport.right + 1 };
+  });
+  expect(rightEdge.scrolled).toBeGreaterThan(0);
+  expect(rightEdge.reachable).toBe(true);
+  await expect(page.getByText("Could not render the Mermaid diagram.")).toBeVisible();
+  await expect(page.getByText("flowchart LR A --> [")).toBeVisible();
+
+  await selectContextMenuAction(page);
+  await expect(diagrams.locator("svg")).toHaveCount(3);
+  await expect(page.getByText("Repaired block")).toBeVisible();
+  await expect(page.getByText("Could not render the Mermaid diagram.")).toHaveCount(0);
+  expect(externalRequests).toEqual([]);
+});
+
+const scaledDisplayTest = test.extend({
+  launchOptions: async ({ launchOptions }, use) => {
+    await use({
+      ...launchOptions,
+      args: [...(launchOptions.args ?? []), "--force-device-scale-factor=1.75"],
+    });
+  },
+  viewport: null,
+});
+scaledDisplayTest("keeps Mermaid node and edge labels inside their bounds at 175% display scale", async ({ page }) => {
+  const triageSourceLines = [
+    "Quellen für die Triage",
+    "Komponentennotizen mit Abfragefiltern und offenen Ausnahmen",
+    "Git-Repository mit Quellcode, Konfiguration und Versionsquellen",
+    "Container-Registries, npm und NuGet für Versionen und Image-Digests",
+  ];
+  const text = [
+    "```mermaid", "flowchart TD",
+    'A(["Mensch nennt Komponente und/oder Umgebung<br/>Stage bei Bedarf eingrenzen"])',
+    'B["Agent startet mit policy-violation<br/>Bei genannten CVE-IDs mit --cve filtern<br/>Nach Violation State sichten · FAIL zuerst"]',
+    `TriageSources[/"${triageSourceLines.join("<br/>")}"/]`,
+    "A -->|Nächste regelmäßige Sichtung oder Wiedervorlage| B",
+    "TriageSources -.-> B",
+    "```",
+  ].join("\n");
+  await serveViewer(page, [{ document: { id: 1, name: "Multiline.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  expect(await page.evaluate(() => window.devicePixelRatio)).toBeCloseTo(1.75);
+  const labels = page.locator(".diagram-scroll foreignObject").filter({ has: page.locator(".nodeLabel, .edgeLabel") });
+  await expect(labels).toHaveCount(4);
+  const clipped = await labels.evaluateAll((elements) => elements.filter((label) => {
+    const bounds = label.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(label.querySelector(".nodeLabel, .edgeLabel")!);
+    return Array.from(range.getClientRects()).some((line) =>
+      line.left < bounds.left - 1 || line.right > bounds.right + 1 ||
+      line.top < bounds.top - 1 || line.bottom > bounds.bottom + 1);
+  }).map((label) => label.textContent));
+  expect(clipped).toEqual([]);
+});
+
+test("switches a single Mermaid diagram's layout and returns to the document layout", async ({ page }) => {
+  const graph = "flowchart TD\nA --> B\nA --> C\nA --> D\nB --> E\nC --> E\nD --> F\nF --> A";
+  const source = `---\nconfig:\n  layout: layered\n---\n%%{init: {"layout":"elk"}}%%\n${graph}`;
+  const text = `\`\`\`mermaid\n${source}\n\`\`\`\n\n\`\`\`mermaid\n${graph}\n\`\`\`\n\n\`\`\`mermaid\nsequenceDiagram\nA->>B: Hello\n\`\`\``;
+  await serveViewer(page, [{ document: { id: 1, name: "Layouts.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const [first, second] = [0, 1].map((index) => page.getByRole("region", { name: "Mermaid diagram" }).nth(index));
+  const layouts = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
+  const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" }).first();
+  const nodePositions = (diagram: typeof first) => diagram.locator("svg g.node").evaluateAll((nodes) =>
+    nodes.map((node) => node.getAttribute("transform")),
+  );
+  await expect(page.getByRole("region", { name: "Mermaid diagram" })).toHaveCount(3);
+  await expect(layouts).toHaveCount(2);
+  const initialPositions = await nodePositions(first);
+  const secondSvg = await second.locator("svg").getAttribute("id");
+  await zoom.press("ArrowRight");
+  const zoomLevel = await zoom.inputValue();
+
+  await layouts.first().focus();
+  await layouts.first().selectOption("dagre");
+  await expect.poll(() => nodePositions(first)).not.toEqual(initialPositions);
+  await expect(layouts.first()).toBeFocused();
+  await expect(zoom).toHaveValue(zoomLevel);
+  await expect(second.locator("svg")).toHaveAttribute("id", secondSvg!);
+
+  const dagrePositions = await nodePositions(first);
+  await layouts.first().selectOption("layered");
+  await expect.poll(() => nodePositions(first)).not.toEqual(dagrePositions);
+  await layouts.first().selectOption("");
+  await expect.poll(() => nodePositions(first)).toEqual(initialPositions);
+  await expect(first).toHaveAttribute("data-markdown-source", `${source}\n`);
+});
+
+test("switches Mermaid edge routing without changing the copied source", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const source = [
+    "---", "config:", "  layout: layered", "  layered:", "    edgeRouting: rounded", "---", "flowchart TD",
+    "A --> B", "A --> C", "A --> D", "B --> E", "C --> E", "D --> E",
+  ].join("\n");
+  const text = `# Routing\n\n\`\`\`mermaid\n${source}\n\`\`\`\n\nEnd of passage`;
+  const externalRequests = await serveViewer(page, [{ document: { id: 1, name: "Routing.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const diagram = page.getByRole("region", { name: "Mermaid diagram" });
+  const svg = diagram.locator("svg");
+  const layout = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
+  const routing = page.getByRole("combobox", { name: "Edge routing for this Mermaid diagram" });
+  const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" });
+  const edgePaths = () => diagram.locator("svg path.flowchart-link").evaluateAll((edges) =>
+    edges.map((edge) => edge.getAttribute("d")),
+  );
+  await expect(svg).toBeVisible();
+  await expect(routing.locator("option")).toHaveText(["Document routing", "Rounded", "Curved", "Stepped", "Straight"]);
+  const roundedPaths = await edgePaths();
+  expect(roundedPaths).toHaveLength(6);
+  await zoom.press("ArrowRight");
+  const zoomLevel = await zoom.inputValue();
+
+  await routing.selectOption("straight");
+  await expect.poll(edgePaths).not.toEqual(roundedPaths);
+  await expect(zoom).toHaveValue(zoomLevel);
+
+  await copyMermaidPassage(page);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+
+  await routing.selectOption("");
+  await expect.poll(edgePaths).toEqual(roundedPaths);
+  const layeredSvg = await svg.getAttribute("id");
+  await layout.selectOption("dagre");
+  await expect(svg).not.toHaveAttribute("id", layeredSvg!);
+  const dagrePaths = await edgePaths();
+  await routing.selectOption("linear");
+  await expect.poll(edgePaths).not.toEqual(dagrePaths);
+
+  await layout.selectOption("elk");
+  await expect(routing).toHaveCount(0);
+  await layout.selectOption("");
+  await expect(routing).toHaveValue("");
+  await expect.poll(edgePaths).toEqual(roundedPaths);
+  expect(externalRequests).toEqual([]);
+});
+
+test("switches a long flowchart to Compact ELK and restores its document layout", async ({ context, page }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const source = [
+    "flowchart TD",
+    'A["Collect the latest feedback from the people using the service"] --> B{"Can the <b>current proposal</b><br/>address the feedback without additional work on &lt;scope&gt;?"}',
+    'B -->|<i>Yes</i>| C["Communicate the decision and record what the team learned"]',
+    'B -->|No| Review@{ shape: diamond, label: "Does the plan need another review before it is ready?" }',
+    "Review --> A",
+    "Review --> C",
+    "classDef decision fill:#f9e3aa,stroke:#835913,color:#412c12",
+    "class B decision",
+    "style Review fill:#def5e7,stroke:#287458,color:#163e30",
+  ].join("\n");
+  const authoredElk = [
+    "---", "config:", "  elk:", "    nodePlacementStrategy: SIMPLE", "    layeringStrategy: LONGEST_PATH",
+    "---", source.replace("flowchart TD", "flowchart-elk TD"),
+  ].join("\n");
+  const text = `# Compact layout\n\n\`\`\`mermaid\n${source}\n\`\`\`\n\n\`\`\`mermaid\n${authoredElk}\n\`\`\`\n\n\`\`\`mermaid\nclassDiagram\nclass Example\n\`\`\`\n\nEnd of passage`;
+  await serveViewer(page, [{ document: { id: 1, name: "Compact.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const diagrams = page.getByRole("region", { name: "Mermaid diagram" });
+  const first = diagrams.first().locator("svg");
+  const second = diagrams.nth(1).locator("svg");
+  const layout = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
+  const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" }).first();
+  await expect(diagrams).toHaveCount(3);
+  await expect(layout).toHaveCount(3);
+  await expect(layout.nth(1).getByRole("option", { name: "Compact ELK" })).toBeAttached();
+  await expect(layout.last().getByRole("option", { name: "Compact ELK" })).toHaveCount(0);
+  const originalViewBox = (await first.getAttribute("viewBox"))!;
+  const secondRender = (await second.getAttribute("id"))!;
+  const secondViewBox = (await second.getAttribute("viewBox"))!;
+  await zoom.press("ArrowRight");
+  const zoomLevel = await zoom.inputValue();
+
+  await layout.first().selectOption({ label: "Compact ELK" });
+  await expect(first).not.toHaveAttribute("viewBox", originalViewBox);
+  await expect(first.locator("foreignObject")).toHaveCount(0);
+  const area = (viewBox: string) => {
+    const [, , width, height] = viewBox.split(/\s+/).map(Number);
+    return width * height;
+  };
+  const compactViewBox = (await first.getAttribute("viewBox"))!;
+  expect(area(compactViewBox)).toBeLessThan(area(originalViewBox));
+  await expect(zoom).toHaveValue(zoomLevel);
+  await expect(second).toHaveAttribute("id", secondRender);
+  await expect(first.locator("path.flowchart-link")).toHaveCount(5);
+  expect(await first.locator(".edgeLabel text").allTextContents()).toContain("Yes");
+  for (const { firstWords, label, fill, stroke, color } of [
+    {
+      firstWords: "Can the current proposal",
+      label: "Can the current proposal address the feedback without additional work on <scope>?",
+      fill: "rgb(249, 227, 170)",
+      stroke: "rgb(131, 89, 19)",
+      color: "rgb(65, 44, 18)",
+    },
+    {
+      firstWords: "Does the plan need",
+      label: "Does the plan need another review before it is ready?",
+      fill: "rgb(222, 245, 231)",
+      stroke: "rgb(40, 116, 88)",
+      color: "rgb(22, 62, 48)",
+    },
+  ]) {
+    const node = first.locator("g.node").filter({ hasText: firstWords });
+    const box = node.locator("rect[rx]");
+    const lines = await node.locator("text > tspan").allTextContents();
+    expect(lines.map((line) => line.trim()).join(" ")).toBe(label);
+    await expect(box).toHaveCSS("fill", fill);
+    await expect(box).toHaveCSS("stroke", stroke);
+    await expect(node.locator("text")).toHaveCSS("fill", color);
+    await expect(box).toHaveCSS("stroke-dasharray", "1px, 3px");
+  }
+
+  await copyMermaidPassage(page);
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text);
+
+  await layout.first().selectOption({ label: "Document layout" });
+  await expect(first).toHaveAttribute("viewBox", originalViewBox);
+  await expect(first.locator("foreignObject").first()).toBeVisible();
+  await expect(zoom).toHaveValue(zoomLevel);
+
+  await layout.nth(1).selectOption({ label: "Compact ELK" });
+  await expect(second).not.toHaveAttribute("id", secondRender);
+  await expect(second.locator("foreignObject")).toHaveCount(0);
+  await expect(second).toHaveAttribute("viewBox", compactViewBox);
+  await layout.nth(1).selectOption({ label: "Document layout" });
+  await expect(second).toHaveAttribute("viewBox", secondViewBox);
+});
+
+test("fits Mermaid diagrams when the window resizes and keeps a manually chosen zoom", async ({ page }) => {
+  const text = "```mermaid\nflowchart LR\n" +
+    Array.from({ length: 10 }, (_, index) => `N${index}[Step ${index + 1}]`).join(" --> ") + "\n```";
+  await serveViewer(page, [{ document: { id: 1, name: "Window width.md", text }, error: null }]);
+  await page.setViewportSize({ width: 1800, height: 720 });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const diagram = page.getByRole("region", { name: "Mermaid diagram" });
+  const svg = diagram.locator("svg");
+  await expect(svg).toBeVisible();
+  const diagramWidth = () => svg.evaluate((element) => element.getBoundingClientRect().width);
+  const viewportWidth = () => diagram.evaluate((element) => element.clientWidth);
+  const wideWidth = await diagramWidth();
+
+  await page.setViewportSize({ width: 440, height: 720 });
+  const narrowWidth = await viewportWidth();
+  expect(narrowWidth).toBeLessThan(wideWidth);
+  await expect.poll(diagramWidth).toBeCloseTo(narrowWidth, 0);
+
+  await page.setViewportSize({ width: 1800, height: 720 });
+  await expect.poll(diagramWidth).toBeCloseTo(wideWidth, 0);
+  await page.setViewportSize({ width: 440, height: 720 });
+
+  const slider = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" });
+  const fit = page.getByRole("button", { name: "Fit to Width" });
+  await expect(slider).toHaveAttribute("aria-valuetext", "Fit to width");
+  await expect.poll(async () => Number(await slider.inputValue())).toBeLessThan(50);
+  await slider.press("ArrowLeft");
+  await expect.poll(diagramWidth).toBeLessThan(narrowWidth);
+  await fit.click();
+  await expect.poll(diagramWidth).toBeCloseTo(narrowWidth, 0);
+
+  await slider.press("ArrowRight");
+  await expect.poll(diagramWidth).toBeGreaterThan(narrowWidth);
+  const manualWidth = await diagramWidth();
+  const manualZoom = await slider.inputValue();
+
+  await page.setViewportSize({ width: 720, height: 720 });
+  await expect.poll(diagramWidth).toBeCloseTo(manualWidth, 0);
+  await expect(slider).toHaveValue(manualZoom);
+
+  await fit.click();
+  await expect(fit).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(diagramWidth).toBeCloseTo(await viewportWidth(), 0);
+});
+
+for (const nested of [false, true]) {
+  test(`uses the available window width for a wide diagram${nested ? " in a quote" : ""} while keeping the reading width`, async ({ page }) => {
+    const name = "Markdown sample 世界.md";
+    const fixture = readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+    const text = nested
+      ? fixture.replace(/\`\`\`mermaid\n[\s\S]*?\`\`\`/g, (block) => block.split("\n").map((line) => `> ${line}`).join("\n"))
+      : fixture;
+    await serveViewer(page, [{ document: { id: 1, name, text }, error: null }]);
+    await page.setViewportSize({ width: 1400, height: 720 });
+    await page.goto("/");
+    await selectContextMenuAction(page);
+
+    const diagram = page.getByRole("region", { name: "Mermaid diagram" }).filter({
+      hasText: "Check the selected local Markdown file",
+    });
+    const svg = diagram.locator("svg");
+    await expect(svg).toBeVisible();
+    const layout = () => diagram.evaluate((element) => {
+      const reader = element.closest("main")!;
+      const heading = reader.querySelector("h1")!;
+      return {
+        diagramWidth: element.clientWidth,
+        diagramScrollWidth: element.scrollWidth,
+        textWidth: heading.clientWidth,
+        pageWidth: reader.clientWidth,
+        pageScrollWidth: reader.scrollWidth,
+      };
+    });
+
+    const svgWidth = await svg.evaluate((element) => element.getBoundingClientRect().width);
+    await page.setViewportSize({ width: Math.ceil(svgWidth) + 35, height: 720 });
+    const horizontalPageOverflow = async () => {
+      const { pageScrollWidth, pageWidth } = await layout();
+      return pageScrollWidth - pageWidth;
+    };
+    await expect.poll(horizontalPageOverflow).toBe(0);
+    const wide = await layout();
+    expect(wide.diagramWidth).toBeGreaterThan(wide.textWidth);
+    expect(wide.diagramScrollWidth).toBe(wide.diagramWidth);
+
+    await page.setViewportSize({ width: 440, height: 720 });
+    await expect.poll(horizontalPageOverflow).toBe(0);
+    const narrow = await layout();
+    expect(narrow.textWidth).toBeLessThan(wide.textWidth);
+    expect(narrow.diagramWidth).toBeLessThan(wide.diagramWidth);
+    expect(narrow.diagramScrollWidth).toBe(narrow.diagramWidth);
+  });
+}
+
+test("uses the available window width while keeping the Mermaid zoom slider under the mouse", async ({ page }) => {
+  const name = "Zoom.md";
+  const text = "```mermaid\nflowchart LR\n" +
+    Array.from({ length: 10 }, (_, index) => `N${index}[Step ${index + 1}]`).join(" --> ") + "\n```";
+  await serveViewer(page, [{ document: { id: 1, name, text }, error: null }]);
+  await page.setViewportSize({ width: 1400, height: 720 });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const reader = page.getByRole("main");
+  const diagram = page.getByRole("region", { name: "Mermaid diagram" });
+  const svgWidth = await diagram.locator("svg").evaluate((element) => element.getBoundingClientRect().width);
+  await page.setViewportSize({ width: Math.ceil(svgWidth * 1.4), height: 720 });
+  const visibleWidth = () => diagram.evaluate((element) => element.clientWidth);
+  const initialWidth = await visibleWidth();
+  const readerWidth = await reader.evaluate((element) => element.clientWidth);
+  expect(initialWidth).toBeLessThan(readerWidth);
+
+  const slider = page.getByRole("slider");
+  await slider.focus();
+  const start = (await slider.boundingBox())!;
+  await page.keyboard.press("ArrowRight");
+  await expect(slider).toHaveValue("110");
+  await expect.poll(visibleWidth).toBeGreaterThan(initialWidth);
+  await expect.poll(async () => (await slider.boundingBox())!.x).toBeCloseTo(start.x, 0);
+  await page.keyboard.press("Home");
+  await expect(slider).toHaveValue("10");
+  await expect.poll(async () => (await slider.boundingBox())!.x).toBeCloseTo(start.x, 0);
+
+  await reader.click({ position: { x: 15, y: 180 } });
+  await expect(slider).toHaveCSS("opacity", "0");
+  const track = (await slider.boundingBox())!;
+  const y = track.y + track.height / 2;
+  await page.mouse.move(track.x + 8, y);
+  await expect(slider).toHaveCSS("opacity", "1");
+  await page.mouse.down();
+  await page.mouse.move(track.x + track.width - 8, y, { steps: 15 });
+  await page.mouse.up();
+  await expect(slider).toHaveValue("200");
+  await expect.poll(visibleWidth).toBe(readerWidth);
+  const end = (await slider.boundingBox())!;
+  expect(end.x).toBeCloseTo(track.x, 0);
+  expect(end.y).toBeCloseTo(track.y, 0);
+  const outerEdges = await diagram.evaluate((element) => {
+    const svg = element.querySelector("svg")!;
+    const bounds = element.getBoundingClientRect();
+    element.scrollLeft = 0;
+    const left = svg.getBoundingClientRect().left >= bounds.left - 1;
+    element.scrollLeft = element.scrollWidth;
+    const right = svg.getBoundingClientRect().right <= bounds.right + 1;
+    return { left, right };
+  });
+  expect(outerEdges).toEqual({ left: true, right: true });
+
+  await page.mouse.move(15, 180);
+  await expect(slider).toHaveCSS("opacity", "0");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(slider).toBeFocused();
+  await expect(slider).toHaveCSS("opacity", "1");
+});
+
+test("refreshes text and diagrams in place and resets the position on a new open", async ({ page }) => {
+  const name = "Current.md";
+  const steps = Array.from({ length: 20 }, (_, index) => `N${index + 1}`).join(" --> ");
+  const diagram = (label: string) => `\n\n\`\`\`mermaid\nflowchart TD\nN0[${label}] --> ${steps}\n\`\`\`\n`;
+  const original = { id: 1, name, text: "# Original text" + diagram("Before") };
+  const updated = { id: 1, name, text: "# Saved text" + diagram("After") };
+  await serveViewer(page, [
+    { document: original, error: null },
+    { document: { ...updated, id: 2 }, error: null },
+  ]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await expect(page.getByText("Before", { exact: true })).toBeVisible();
+
+  const reader = page.getByRole("main");
+  await reader.evaluate((element) => { element.scrollTop = 850; });
+  const position = () => reader.evaluate((element) => element.scrollTop);
+  expect(await position()).toBe(850);
+
+  await page.evaluate((document) => {
+    window.dispatchEvent(new CustomEvent("test-refresh", { detail: { document, error: null } }));
+  }, updated);
+  await expect(page.getByRole("heading", { name: "Saved text" })).toBeVisible();
+  await expect(page.getByText("After", { exact: true })).toBeVisible();
+  expect(await position()).toBe(850);
+
+  await page.keyboard.press("Control+o");
+  await expect.poll(position).toBe(0);
+});

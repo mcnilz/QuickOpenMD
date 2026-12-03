@@ -1,0 +1,94 @@
+import { memo, useMemo } from "react";
+import type { RefObject } from "react";
+import Markdown from "react-markdown";
+import type { Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { DocumentMetadata, readFrontmatter } from "./DocumentMetadata";
+import { MermaidDiagram } from "./MermaidDiagram";
+
+function relativeMarkdownPath(href: string): string | undefined {
+  try {
+    const path = decodeURIComponent(href.split(/[?#]/, 1)[0]);
+    if (/\.(md|markdown)$/i.test(path) && !/^[\\/]|:/.test(path)) return path;
+  } catch {
+    // Omit links with malformed URL encoding.
+  }
+}
+
+export type LinkDestination = "currentWindow" | "newWindow";
+type OpenLink = (path: string, destination: LinkDestination) => void;
+
+function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: OpenLink): Components {
+  return {
+    a({ children, href }) {
+      const path = href && relativeMarkdownPath(href);
+      if (path) {
+        return (
+          <a
+            className="document-link"
+            href={href}
+            onClick={(event) => {
+              event.preventDefault();
+              openLink(path, "currentWindow");
+            }}
+            onMouseDown={(event) => {
+              if (event.button === 1) event.preventDefault();
+            }}
+            onAuxClick={(event) => {
+              if (event.button === 1) {
+                event.preventDefault();
+                openLink(path, "newWindow");
+              }
+            }}
+            onDragStart={(event) => event.preventDefault()}
+          >
+            {children}
+          </a>
+        );
+      }
+      return <span className="document-link" title={href} data-markdown-href={href}>{children}</span>;
+    },
+    img({ alt }) {
+      return alt ? <span className="image-description">{alt}</span> : null;
+    },
+    pre({ children, node }) {
+      const code = node?.children[0];
+      if (
+        code?.type === "element" && code.tagName === "code" &&
+        Array.isArray(code.properties.className) && code.properties.className.includes("language-mermaid")
+      ) {
+        const source = code.children.map((part) => part.type === "text" ? part.value : "").join("");
+        return <MermaidDiagram key={source} source={source} reader={reader} />;
+      }
+      return <pre>{children}</pre>;
+    },
+    table({ children }) {
+      return (
+        <div className="table-scroll" role="region" aria-label="Table" tabIndex={0}>
+          <table>{children}</table>
+        </div>
+      );
+    },
+  };
+}
+
+export const MarkdownDocument = memo(function MarkdownDocument({
+  text,
+  reader,
+  openLink,
+}: {
+  text: string;
+  reader: RefObject<HTMLElement | null>;
+  openLink: OpenLink;
+}) {
+  const components = useMemo(() => markdownComponents(reader, openLink), [reader, openLink]);
+  const frontmatter = useMemo(() => readFrontmatter(text), [text]);
+  return (
+    <article className="markdown-body">
+      {frontmatter && <DocumentMetadata fields={frontmatter.metadata} />}
+      <Markdown skipHtml remarkPlugins={[remarkGfm]} components={components}>
+        {frontmatter?.body ?? text}
+      </Markdown>
+    </article>
+  );
+});

@@ -1,0 +1,1046 @@
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    thread,
+    time::Duration,
+};
+use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, ipc::Channel};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+pub(crate) const MAIN_WINDOW: &str = "main";
+
+pub(crate) struct OpenRequest {
+    label: String,
+    id: u64,
+}
+
+struct NewWindowSource {
+    label: String,
+    document_id: Option<u64>,
+    latest_request: u64,
+}
+
+enum OpenDestination {
+    Current(OpenRequest),
+    NewWindow(NewWindowSource),
+}
+
+enum OpenOutcome {
+    KeepDestination,
+    Reuse(WindowReuse),
+    DiscardDestination,
+}
+
+impl OpenOutcome {
+    fn focus_existing(self) {
+        if let Self::Reuse(window) = self {
+            window.focus();
+        }
+    }
+}
+
+enum WindowReuse {
+    Available(WebviewWindow),
+    WhenBuilt,
+}
+
+impl WindowReuse {
+    fn focus(self) {
+        if let Self::Available(window) = self {
+            focus_window(&window);
+        }
+    }
+}
+
+impl OpenDestination {
+    fn open(self, app: &AppHandle, path: PathBuf) {
+        match self {
+            Self::Current(request) => read_document(app, request, path),
+            Self::NewWindow(source) => open_in_new_window(app, path, Some(source)),
+        }
+    }
+}
+
+pub(crate) struct ViewerWindows {
+    next_window: u64,
+    windows: HashMap<String, OpenRequests>,
+}
+
+impl Default for ViewerWindows {
+    fn default() -> Self {
+        Self {
+            next_window: 0,
+            windows: HashMap::from([(MAIN_WINDOW.into(), OpenRequests::default())]),
+        }
+    }
+}
+
+impl ViewerWindows {
+    pub(crate) fn begin_startup(&mut self) -> OpenRequest {
+        let requests = self
+            .windows
+            .get_mut(MAIN_WINDOW)
+            .expect("Main window state is missing");
+        OpenRequest {
+            label: MAIN_WINDOW.into(),
+            id: requests.begin(Navigation::Direct),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, label: &str) {
+        self.windows.remove(label);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    fn reserve_window(&mut self) -> OpenRequest {
+        self.next_window += 1;
+        let label = format!("viewer-{}", self.next_window);
+        let mut requests = OpenRequests {
+            window_build: WindowBuild::Building,
+            ..OpenRequests::default()
+        };
+        let id = requests.begin(Navigation::Direct);
+        self.windows.insert(label.clone(), requests);
+        OpenRequest { label, id }
+    }
+
+    fn window_showing(&mut self, app: &AppHandle, path: &DocumentPath) -> Option<WindowReuse> {
+        self.windows.iter_mut().find_map(|(label, requests)| {
+            let active = requests.active_document.as_ref()?;
+            if !active.path.matches(path) {
+                return None;
+            }
+            if let Some(window) = app.get_webview_window(label) {
+                return Some(WindowReuse::Available(window));
+            }
+            match requests.window_build {
+                WindowBuild::Ready => None,
+                WindowBuild::Building | WindowBuild::FocusWhenBuilt => {
+                    requests.window_build = WindowBuild::FocusWhenBuilt;
+                    Some(WindowReuse::WhenBuilt)
+                }
+            }
+        })
+    }
+
+    fn destination_for(
+        &mut self,
+        app: &AppHandle,
+        request: &OpenRequest,
+        path: &DocumentPath,
+    ) -> Result<&mut OpenRequests, OpenOutcome> {
+        if self.pending_request(request).is_none() {
+            return Err(OpenOutcome::DiscardDestination);
+        }
+        let existing = self.window_showing(app, path);
+        let requests = self
+            .pending_request(request)
+            .expect("The request is pending");
+        if let Some(window) = existing {
+            requests.finish_reopen();
+            return Err(OpenOutcome::Reuse(window));
+        }
+        Ok(requests)
+    }
+
+    fn pending_request(&mut self, request: &OpenRequest) -> Option<&mut OpenRequests> {
+        self.windows
+            .get_mut(&request.label)
+            .filter(|requests| requests.latest == request.id)
+    }
+
+    fn report_new_window_error(&mut self, source: &NewWindowSource, message: String) {
+        if let Some(requests) = self.windows.get_mut(&source.label) {
+            requests.report_new_window_error(source, message);
+        }
+    }
+}
+
+pub(crate) fn viewer_windows(app: &AppHandle) -> MutexGuard<'_, ViewerWindows> {
+    app.state::<Mutex<ViewerWindows>>()
+        .inner()
+        .lock()
+        .expect("Could not lock viewer window state")
+}
+
+#[derive(Clone, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+struct Document {
+    id: u64,
+    name: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<ReadingPosition>,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReadingPosition {
+    scroll_top: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block: Option<ReadingBlock>,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+struct ReadingBlock {
+    index: usize,
+    offset: f64,
+}
+
+fn dropped_markdown(paths: Vec<PathBuf>) -> Result<PathBuf, String> {
+    let [path]: [PathBuf; 1] = paths
+        .try_into()
+        .map_err(|_| "Drop exactly one Markdown file.")?;
+    if !is_markdown(&path) || fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+        return Err("Drop a file with the .md or .markdown extension.".into());
+    }
+    Ok(path)
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+}
+
+fn filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DocumentView {
+    document: Option<Document>,
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_file: Option<String>,
+}
+
+struct DocumentPath {
+    requested: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl DocumentPath {
+    fn new(requested: impl Into<PathBuf>) -> Self {
+        let requested = requested.into();
+        let canonical = fs::canonicalize(&requested).ok();
+        Self {
+            requested,
+            canonical,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.requested == other.requested
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|path| other.canonical.as_ref() == Some(path))
+    }
+}
+
+struct ActiveDocument {
+    path: DocumentPath,
+    document: Document,
+    pending_text: Option<String>,
+}
+
+enum OpenPrompt {
+    FileDialog,
+    CheckingDrop,
+    DroppedFile(PathBuf),
+}
+
+#[derive(Default)]
+enum Navigation {
+    #[default]
+    Direct,
+    FollowLink(ReadingPosition),
+    Back,
+}
+
+struct HistoryEntry {
+    path: PathBuf,
+    position: ReadingPosition,
+}
+
+#[derive(Default)]
+enum WindowBuild {
+    #[default]
+    Ready,
+    Building,
+    FocusWhenBuilt,
+}
+
+#[derive(Default)]
+struct OpenRequests {
+    latest: u64,
+    navigation: Navigation,
+    history: Vec<HistoryEntry>,
+    prompt: Option<OpenPrompt>,
+    active_document: Option<ActiveDocument>,
+    error: Option<String>,
+    subscriber: Option<Channel<DocumentView>>,
+    window_build: WindowBuild,
+}
+
+impl OpenRequests {
+    fn finish_drop_validation(
+        &mut self,
+        result: Result<DocumentPath, String>,
+    ) -> Option<(u64, DocumentPath)> {
+        match result {
+            Ok(path) if self.active_document.is_none() => {
+                self.prompt = None;
+                return Some((self.begin(Navigation::Direct), path));
+            }
+            Ok(path) => self.prompt = Some(OpenPrompt::DroppedFile(path.requested)),
+            Err(message) => {
+                self.error = Some(message);
+                self.prompt = None;
+            }
+        }
+        self.publish();
+        None
+    }
+
+    fn begin_prompt(&mut self, prompt: OpenPrompt) -> bool {
+        if self.prompt.is_some() {
+            return false;
+        }
+
+        self.prompt = Some(prompt);
+        true
+    }
+
+    fn begin(&mut self, navigation: Navigation) -> u64 {
+        self.latest += 1;
+        self.navigation = navigation;
+        self.latest
+    }
+
+    fn current_window(&mut self, label: &str, navigation: Navigation) -> OpenDestination {
+        OpenDestination::Current(OpenRequest {
+            label: label.into(),
+            id: self.begin(navigation),
+        })
+    }
+
+    fn active_document_id(&self) -> Option<u64> {
+        self.active_document
+            .as_ref()
+            .map(|active| active.document.id)
+    }
+
+    fn new_window_source(&self, label: &str) -> NewWindowSource {
+        NewWindowSource {
+            label: label.into(),
+            document_id: self.active_document_id(),
+            latest_request: self.latest,
+        }
+    }
+
+    fn report_new_window_error(&mut self, source: &NewWindowSource, message: String) {
+        if self.latest == source.latest_request && self.active_document_id() == source.document_id {
+            self.error = Some(message);
+            self.publish();
+        }
+    }
+
+    fn navigation_source(&self, document_id: u64) -> Option<&ActiveDocument> {
+        self.active_document
+            .as_ref()
+            .filter(|active| active.document.id == document_id && self.prompt.is_none())
+    }
+
+    fn begin_back(&mut self, document_id: u64) -> Option<(u64, PathBuf)> {
+        self.navigation_source(document_id)?;
+        let path = self.history.last()?.path.clone();
+        Some((self.begin(Navigation::Back), path))
+    }
+
+    fn finish_reopen(&mut self) {
+        if matches!(self.navigation, Navigation::Back) {
+            self.history.pop();
+        }
+    }
+
+    fn finish(&mut self, request: u64, result: Result<(DocumentPath, String), String>) {
+        if request != self.latest {
+            return;
+        }
+
+        match result {
+            Ok((path, text)) => {
+                let position = match &self.navigation {
+                    Navigation::Direct => {
+                        self.history.clear();
+                        None
+                    }
+                    Navigation::FollowLink(position) => {
+                        if let Some(active) = &self.active_document {
+                            self.history.push(HistoryEntry {
+                                path: active.path.requested.clone(),
+                                position: position.clone(),
+                            });
+                        }
+                        None
+                    }
+                    Navigation::Back => self.history.pop().map(|entry| entry.position),
+                };
+                let name = filename(&path.requested);
+                self.active_document = Some(ActiveDocument {
+                    path,
+                    document: Document {
+                        id: request,
+                        name,
+                        text,
+                        position,
+                    },
+                    pending_text: None,
+                });
+                self.error = None;
+            }
+            Err(message) => {
+                if matches!(self.navigation, Navigation::Back) {
+                    // A missing history document must not block older entries.
+                    self.history.pop();
+                }
+                self.error = Some(message);
+            }
+        }
+
+        self.publish();
+    }
+
+    fn watched_file(&self) -> Option<(u64, PathBuf)> {
+        let active = self.active_document.as_ref()?;
+        Some((active.document.id, active.path.requested.clone()))
+    }
+
+    fn refresh(&mut self, id: u64, text: Option<String>) {
+        let Some(active) = self
+            .active_document
+            .as_mut()
+            .filter(|active| active.document.id == id)
+        else {
+            return;
+        };
+        let Some(text) = text.filter(|text| *text != active.document.text) else {
+            active.pending_text = None;
+            return;
+        };
+
+        // Brief intermediate contents can appear while another program saves the file.
+        if active.pending_text.as_ref() == Some(&text) {
+            active.pending_text = None;
+            active.document.text = text;
+            self.publish();
+        } else {
+            active.pending_text = Some(text);
+        }
+    }
+
+    fn view(&self) -> DocumentView {
+        DocumentView {
+            document: self
+                .active_document
+                .as_ref()
+                .map(|active| active.document.clone()),
+            error: self.error.clone(),
+            dropped_file: match &self.prompt {
+                Some(OpenPrompt::DroppedFile(path)) => Some(filename(path)),
+                _ => None,
+            },
+        }
+    }
+
+    fn publish(&self) {
+        if let Some(channel) = &self.subscriber {
+            let _ = channel.send(self.view());
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn subscribe_to_documents(
+    window: WebviewWindow,
+    channel: Channel<DocumentView>,
+) -> Result<(), String> {
+    let mut viewers = viewer_windows(window.app_handle());
+    let requests = viewers
+        .windows
+        .get_mut(window.label())
+        .ok_or("The viewer window is closed.")?;
+    channel
+        .send(requests.view())
+        .map_err(|error| error.to_string())?;
+    requests.subscriber = Some(channel);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn choose_markdown(window: WebviewWindow) {
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    {
+        let mut viewers = viewer_windows(&app);
+        let Some(requests) = viewers.windows.get_mut(&label) else {
+            return;
+        };
+        if !requests.begin_prompt(OpenPrompt::FileDialog) {
+            return;
+        }
+    }
+
+    let handle = app.clone();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Open a Markdown file")
+        .add_filter("Markdown files", &["md", "markdown"])
+        .pick_file(move |selection| {
+            let (request, selection) = {
+                let mut viewers = viewer_windows(&handle);
+                let Some(requests) = viewers.windows.get_mut(&label) else {
+                    return;
+                };
+                requests.prompt = None;
+                let Some(selection) = selection else { return };
+                let request = OpenRequest {
+                    label,
+                    id: requests.begin(Navigation::Direct),
+                };
+                (request, selection)
+            };
+            match selection.into_path() {
+                Ok(path) => read_document(&handle, request, path),
+                Err(_) => {
+                    if let Some(requests) = viewer_windows(&handle).pending_request(&request) {
+                        requests
+                            .finish(request.id, Err("The selected file path is invalid.".into()));
+                    }
+                }
+            }
+        });
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "window", rename_all = "camelCase")]
+pub(crate) enum LinkTarget {
+    CurrentWindow { position: ReadingPosition },
+    NewWindow,
+}
+
+#[tauri::command]
+pub(crate) fn open_markdown_link(
+    window: WebviewWindow,
+    document_id: u64,
+    path: String,
+    target: LinkTarget,
+) -> Result<(), String> {
+    let relative_path = Path::new(&path);
+    if relative_path.has_root() || path.contains(':') || !is_markdown(relative_path) {
+        return Err("The link must point to a Markdown file using a relative path.".into());
+    }
+
+    let app = window.app_handle();
+    let label = window.label();
+    let (destination, target) = {
+        let mut viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get_mut(label) else {
+            return Ok(());
+        };
+        let Some(active) = requests.navigation_source(document_id) else {
+            return Ok(());
+        };
+        let directory = active
+            .path
+            .requested
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        let path = directory.join(relative_path);
+        let destination = match target {
+            LinkTarget::CurrentWindow { position } => {
+                requests.current_window(label, Navigation::FollowLink(position))
+            }
+            LinkTarget::NewWindow => OpenDestination::NewWindow(requests.new_window_source(label)),
+        };
+        (destination, path)
+    };
+    destination.open(app, target);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn go_back(window: WebviewWindow, document_id: u64) {
+    let app = window.app_handle();
+    let label = window.label();
+    let back = viewer_windows(app)
+        .windows
+        .get_mut(label)
+        .and_then(|requests| requests.begin_back(document_id));
+    if let Some((id, path)) = back {
+        read_document(
+            app,
+            OpenRequest {
+                label: label.into(),
+                id,
+            },
+            path,
+        );
+    }
+}
+
+pub(crate) fn open_activation(app: &AppHandle, path: PathBuf) {
+    open_in_new_window(app, path, None);
+}
+
+pub(crate) fn open_drop(app: &AppHandle, label: String, paths: Vec<PathBuf>) {
+    {
+        let mut viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get_mut(&label) else {
+            return;
+        };
+        if !requests.begin_prompt(OpenPrompt::CheckingDrop) {
+            return;
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = dropped_markdown(paths).map(DocumentPath::new);
+        let open = {
+            let mut viewers = viewer_windows(&app);
+            if !viewers.windows.contains_key(&label) {
+                return;
+            }
+            let existing = result
+                .as_ref()
+                .ok()
+                .and_then(|path| viewers.window_showing(&app, path));
+            let Some(requests) = viewers.windows.get_mut(&label) else {
+                return;
+            };
+            if let Some(existing) = existing {
+                requests.prompt = None;
+                drop(viewers);
+                existing.focus();
+                return;
+            }
+            requests.finish_drop_validation(result)
+        };
+        if let Some((id, path)) = open {
+            load_into_destination(&app, &OpenRequest { label, id }, path, None).focus_existing();
+        }
+    });
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DropChoice {
+    Replace,
+    NewWindow,
+    Cancel,
+}
+
+#[tauri::command]
+pub(crate) fn resolve_drop(window: WebviewWindow, choice: DropChoice) {
+    let app = window.app_handle();
+    let label = window.label();
+    let (path, destination) = {
+        let mut viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get_mut(label) else {
+            return;
+        };
+        let Some(OpenPrompt::DroppedFile(path)) = &requests.prompt else {
+            return;
+        };
+        let path = path.clone();
+        requests.prompt = None;
+        let destination = match choice {
+            DropChoice::Replace => Some(requests.current_window(label, Navigation::Direct)),
+            DropChoice::NewWindow => Some(OpenDestination::NewWindow(
+                requests.new_window_source(label),
+            )),
+            DropChoice::Cancel => None,
+        };
+        requests.publish();
+        (path, destination)
+    };
+
+    if let Some(destination) = destination {
+        destination.open(app, path);
+    }
+}
+
+pub(crate) fn read_document(app: &AppHandle, request: OpenRequest, path: PathBuf) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        load_into_destination(&app, &request, DocumentPath::new(path), None).focus_existing();
+    });
+}
+
+pub(crate) fn focus_window(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+fn load_into_destination(
+    app: &AppHandle,
+    request: &OpenRequest,
+    path: DocumentPath,
+    source: Option<&NewWindowSource>,
+) -> OpenOutcome {
+    if let Err(outcome) = viewer_windows(app).destination_for(app, request, &path) {
+        return outcome;
+    }
+
+    let result = read_markdown(&path.requested);
+    let mut viewers = viewer_windows(app);
+    // Another request may have finished opening this file while it was being read.
+    let requests = match viewers.destination_for(app, request, &path) {
+        Ok(requests) => requests,
+        Err(outcome) => return outcome,
+    };
+    if let (Err(message), Some(source)) = (&result, source) {
+        viewers.report_new_window_error(source, message.clone());
+        return OpenOutcome::DiscardDestination;
+    }
+    requests.finish(request.id, result.map(|text| (path, text)));
+    OpenOutcome::KeepDestination
+}
+
+fn open_in_new_window(app: &AppHandle, path: PathBuf, source: Option<NewWindowSource>) {
+    let request = viewer_windows(app).reserve_window();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome =
+            load_into_destination(&app, &request, DocumentPath::new(path), source.as_ref());
+        if !matches!(outcome, OpenOutcome::KeepDestination) {
+            outcome.focus_existing();
+            viewer_windows(&app).remove(&request.label);
+            exit_if_no_windows(&app);
+            return;
+        }
+        // WebView2 window creation must run outside the Windows event callback.
+        let mut config = app.config().app.windows[0].clone();
+        config.label = request.label.clone();
+        let window =
+            WebviewWindowBuilder::from_config(&app, &config).and_then(WebviewWindowBuilder::build);
+        if let Ok(window) = window {
+            let build = viewer_windows(&app)
+                .windows
+                .get_mut(&request.label)
+                .map(|requests| std::mem::take(&mut requests.window_build));
+            if matches!(build, Some(WindowBuild::FocusWhenBuilt)) {
+                focus_window(&window);
+            }
+        } else {
+            viewer_windows(&app).remove(&request.label);
+            let message = "Could not open a new viewer window.";
+            if let Some(source) = source {
+                viewer_windows(&app).report_new_window_error(&source, message.into());
+                exit_if_no_windows(&app);
+            } else {
+                let handle = app.clone();
+                app.dialog()
+                    .message(message)
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| exit_if_no_windows(&handle));
+            }
+        }
+    });
+}
+
+fn exit_if_no_windows(app: &AppHandle) {
+    let empty = viewer_windows(app).is_empty();
+    if empty {
+        app.exit(0);
+    }
+}
+
+fn read_markdown(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map(|mut text| {
+            if text.starts_with('\u{feff}') {
+                text.drain(..'\u{feff}'.len_utf8());
+            }
+            text
+        })
+        .map_err(|error| {
+            let reason = match error.kind() {
+                io::ErrorKind::NotFound => "The file was not found.",
+                io::ErrorKind::PermissionDenied => "Access was denied.",
+                io::ErrorKind::InvalidData => "The file is not valid UTF-8 text.",
+                _ => "Could not read the file.",
+            };
+            format!("{} – {reason}", path.display())
+        })
+}
+
+pub(crate) fn watch_documents(app: AppHandle) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let watched: Vec<_> = viewer_windows(&app)
+                .windows
+                .iter()
+                .filter_map(|(label, requests)| {
+                    let (id, path) = requests.watched_file()?;
+                    Some((label.clone(), id, path))
+                })
+                .collect();
+            let mut contents = HashMap::new();
+            for (label, id, path) in watched {
+                let text = contents
+                    .entry(path)
+                    .or_insert_with_key(|path| read_markdown(path).ok());
+                if let Some(requests) = viewer_windows(&app).windows.get_mut(&label) {
+                    requests.refresh(id, text.clone());
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn asks_for_a_drop_choice_only_when_a_document_is_open() {
+        let mut requests = OpenRequests::default();
+        let markdown = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/Markdown sample 世界.md");
+        assert!(requests.begin_prompt(OpenPrompt::CheckingDrop));
+        let open = requests.finish_drop_validation(Ok(DocumentPath::new(markdown)));
+        assert!(requests.view().dropped_file.is_none());
+        let (id, path) = open.expect("The drop opens directly");
+        let text = read_markdown(&path.requested).unwrap();
+        requests.finish(id, Ok((path, text)));
+        assert_eq!(
+            requests.view().document.unwrap().name,
+            "Markdown sample 世界.md"
+        );
+
+        assert!(requests.begin_prompt(OpenPrompt::CheckingDrop));
+        assert!(
+            requests
+                .finish_drop_validation(Ok(DocumentPath::new("Dropped.md")))
+                .is_none()
+        );
+        assert_eq!(requests.view().dropped_file.as_deref(), Some("Dropped.md"));
+        assert_eq!(
+            requests.view().document.unwrap().name,
+            "Markdown sample 世界.md"
+        );
+    }
+
+    #[test]
+    fn reads_only_one_markdown_file_from_a_drop() {
+        let read_drop = |paths| {
+            let path = dropped_markdown(paths)?;
+            let text = read_markdown(&path)?;
+            Ok::<_, String>((path, text))
+        };
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let fixtures = project.join("tests").join("fixtures");
+        let markdown = fixtures.join("Markdown sample 世界.md");
+        let (path, text) = read_drop(vec![markdown.clone()]).unwrap();
+        assert_eq!(path, markdown);
+        assert!(text.contains("# Markdown and Mermaid sample"));
+
+        assert!(
+            read_drop(vec![markdown.clone(), markdown.clone()])
+                .err()
+                .unwrap()
+                .contains("Drop exactly one Markdown file.")
+        );
+        assert!(read_drop(vec![fixtures]).is_err());
+        assert!(read_drop(vec![project.join("package.json")]).is_err());
+        assert!(
+            read_drop(vec![markdown.with_file_name("Missing.markdown")])
+                .err()
+                .unwrap()
+                .contains("The file was not found.")
+        );
+    }
+
+    #[test]
+    fn keeps_back_history_across_read_errors_and_restores_the_reading_position() {
+        let mut requests = OpenRequests::default();
+        let home = requests.begin(Navigation::Direct);
+        requests.finish(
+            home,
+            Ok((DocumentPath::new("Overview.md"), "# Overview".into())),
+        );
+
+        let missing = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
+        requests.finish(missing, Err("The file was not found.".into()));
+        assert_eq!(requests.view().document.unwrap().id, home);
+        assert!(requests.begin_back(home).is_none());
+
+        let intermediate = requests.begin(Navigation::FollowLink(ReadingPosition {
+            scroll_top: 840.5,
+            block: Some(ReadingBlock {
+                index: 12,
+                offset: 7.5,
+            }),
+        }));
+        requests.finish(
+            intermediate,
+            Ok((
+                DocumentPath::new("Intermediate.md"),
+                "# Intermediate".into(),
+            )),
+        );
+        let target = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
+        requests.finish(
+            target,
+            Ok((DocumentPath::new("Destination.md"), "# Destination".into())),
+        );
+        assert!(requests.begin_back(home).is_none());
+
+        let (failed_back, path) = requests.begin_back(target).expect("The reader can go back");
+        assert_eq!(path, Path::new("Intermediate.md"));
+        requests.finish(failed_back, Err("The file was not found.".into()));
+        assert_eq!(requests.view().document.unwrap().id, target);
+        assert!(requests.view().error.is_some());
+
+        let (back, path) = requests
+            .begin_back(target)
+            .expect("Older documents are still reachable");
+        assert_eq!(path, Path::new("Overview.md"));
+        requests.finish(
+            back,
+            Ok((DocumentPath::new(path), "# Updated overview".into())),
+        );
+        let previous = requests.view().document.unwrap();
+        assert_eq!(previous.text, "# Updated overview");
+        let position = previous.position.unwrap();
+        assert_eq!(position.scroll_top, 840.5);
+        let block = position.block.unwrap();
+        assert_eq!(block.index, 12);
+        assert_eq!(block.offset, 7.5);
+        assert!(requests.begin_back(back).is_none());
+    }
+
+    #[test]
+    fn going_back_can_continue_after_focusing_a_document_in_another_window() {
+        let mut requests = OpenRequests::default();
+        let first = requests.begin(Navigation::Direct);
+        requests.finish(first, Ok((DocumentPath::new("First.md"), String::new())));
+        let second = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
+        requests.finish(second, Ok((DocumentPath::new("Second.md"), String::new())));
+        let third = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
+        requests.finish(third, Ok((DocumentPath::new("Third.md"), String::new())));
+
+        let (_, previous) = requests.begin_back(third).unwrap();
+        assert_eq!(previous, Path::new("Second.md"));
+        requests.finish_reopen();
+
+        assert_eq!(requests.view().document.unwrap().id, third);
+        let (_, previous) = requests.begin_back(third).unwrap();
+        assert_eq!(previous, Path::new("First.md"));
+    }
+
+    #[test]
+    fn a_new_window_error_only_appears_on_its_source_document() {
+        let mut requests = OpenRequests::default();
+        let source_document = requests.begin(Navigation::Direct);
+        requests.finish(
+            source_document,
+            Ok((DocumentPath::new("Source.md"), String::new())),
+        );
+        let pending = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
+        let source = requests.new_window_source("main");
+        let message = "The file was not found.";
+
+        requests.report_new_window_error(&source, message.into());
+        assert_eq!(requests.view().error.as_deref(), Some(message));
+
+        requests.finish(
+            pending,
+            Ok((DocumentPath::new("Destination.md"), String::new())),
+        );
+        requests.report_new_window_error(&source, message.into());
+        assert_eq!(requests.view().document.unwrap().id, pending);
+        assert!(requests.view().error.is_none());
+    }
+
+    #[test]
+    fn publishes_only_the_newest_overlapping_open_result_to_the_reader() {
+        let document = |name: &str| (DocumentPath::new(name), String::new());
+        let (sender, updates) = mpsc::channel::<DocumentView>();
+        let mut requests = OpenRequests {
+            subscriber: Some(Channel::new(move |message| {
+                sender
+                    .send(message.deserialize()?)
+                    .expect("reader is listening");
+                Ok(())
+            })),
+            ..OpenRequests::default()
+        };
+
+        let baseline = requests.begin(Navigation::Direct);
+        requests.finish(baseline, Ok(document("Previous.md")));
+        assert_eq!(
+            updates.try_recv().unwrap().document.unwrap().name,
+            "Previous.md"
+        );
+
+        let older = requests.begin(Navigation::Direct);
+        let newer = requests.begin(Navigation::Direct);
+        requests.finish(newer, Err("The new file was not found.".into()));
+        requests.finish(older, Ok(document("Too late.md")));
+        let failed_open = updates.try_recv().unwrap();
+        assert_eq!(failed_open.document.unwrap().name, "Previous.md");
+        assert_eq!(
+            failed_open.error.as_deref(),
+            Some("The new file was not found.")
+        );
+
+        let older_success = requests.begin(Navigation::Direct);
+        let older_error = requests.begin(Navigation::Direct);
+        let newer = requests.begin(Navigation::Direct);
+        requests.finish(newer, Ok(document("Current.markdown")));
+        requests.finish(older_success, Ok(document("Too late.md")));
+        requests.finish(older_error, Err("Late read error".into()));
+        let successful_open = updates.try_recv().unwrap();
+        assert_eq!(successful_open.document.unwrap().name, "Current.markdown");
+        assert!(successful_open.error.is_none());
+        assert!(updates.try_recv().is_err());
+
+        assert_eq!(
+            requests.watched_file(),
+            Some((newer, "Current.markdown".into()))
+        );
+        requests.refresh(baseline, Some("Late change".into()));
+        requests.refresh(newer, Some(String::new()));
+        assert!(updates.try_recv().is_err());
+
+        requests.refresh(newer, Some("Incomplete change".into()));
+        assert!(updates.try_recv().is_err());
+        requests.refresh(newer, Some("Saved change".into()));
+        assert!(updates.try_recv().is_err());
+        requests.refresh(newer, Some("Saved change".into()));
+        let refreshed = updates.try_recv().unwrap().document.unwrap();
+        assert_eq!(refreshed.id, newer);
+        assert_eq!(refreshed.text, "Saved change");
+    }
+}
