@@ -1,11 +1,12 @@
 {
   "assessment": {
-    "for": "c31681a86f10b44824e88bdc5a35c3546ac4ac28bf6d0f23330ec34c6a8417f7",
-    "notices": "updated",
-    "finding": "Compared the npm and Cargo manifests and lockfiles with the reviewed inputs. The differences are the first-party package and executable names and the Tauri product name, window title, and application identifier. The notices heading now names QuickOpenMD. The frontend inventory, locked Windows x64 dependency graph, Rust toolchain, WebView2 Loader, third-party terms, and required source archives remain as reviewed."
+    "for": "3e2b9c7a6aca25557953d6dc11c8f5af8a0f01dcc91b798613899352536b67ca",
+    "notices": "unchanged",
+    "finding": "Compared the monitored inputs and release packaging changes with the reviewed versions. The npm manifest adds only a first-party version check that uses Node.js built-ins and Cargo. Both lockfiles, the Rust toolchain, frontend inventory, and bundled source archives are identical to the reviewed inputs.",
+    "unchangedReason": "Version validation leaves the shipped third-party components, license terms, and source obligations unchanged."
   },
   "inputs": {
-    "package.json": "89eb6835481360a858a5e899bedb8fb52db2084a628a2e6fa44c416099a63c3b",
+    "package.json": "b406fefb15b978e822527dda490a461d132857fe973421aadcd1a8454ca51d2a",
     "package-lock.json": "69653ecead385e4d1ef48198dd9b9fbcd9e0cac872f6b7de4c7ea3f852d0311e",
     "src-tauri/Cargo.toml": "0fc9f2ebe545a1ea58475b6906cd96ea109aea9a7bda6615d92c05eeb128f9de",
     "src-tauri/Cargo.lock": "7b2b7fcf0837cf3c5f6b3fed42903ce964ea9a6a1657651adbe16574c02bd866",

@@ -13,6 +13,9 @@ function Get-Sha256([string]$Path) {
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+    $version = & node scripts/check-versions.mjs @args
+    if ($LASTEXITCODE -ne 0) { throw 'Version verification failed.' }
+
     $review = Get-Content -LiteralPath 'licenses/review.json' -Raw | ConvertFrom-Json
     & node scripts/check-licenses.mjs
     if ($LASTEXITCODE -ne 0) { throw 'License verification failed.' }
@@ -75,7 +78,6 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $output | Out-Null
-    $version = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
     $zip = Join-Path $output "$appName-$version-windows-x64.zip"
     $temporaryZip = "$zip.$([Guid]::NewGuid().ToString('N')).tmp"
     Add-Type -AssemblyName System.IO.Compression

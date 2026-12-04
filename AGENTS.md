@@ -1,3 +1,7 @@
+# Project language
+
+Use English for all project content, including app labels and messages, documentation, issues, and release notes.
+
 # Dependency licensing
 
 Review additions, updates, removals, and replacements in dependency manifests, lockfiles, vendored code, bundled assets, and the Windows release toolchain. Check direct and transitive dependencies plus code inside prebuilt bundles.

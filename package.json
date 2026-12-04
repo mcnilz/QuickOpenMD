@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run licenses:check && npm run typecheck && vite build",
     "test": "npm run build && node --test scripts/check-licenses.test.mjs && playwright test",
+    "version:check": "node scripts/check-versions.mjs",
     "licenses:check": "node scripts/check-licenses.mjs",
     "licenses:inputs": "node scripts/check-licenses.mjs --inputs",
     "release:windows": "powershell -NoProfile -File scripts/package-windows.ps1",

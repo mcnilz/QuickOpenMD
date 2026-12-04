@@ -37,6 +37,15 @@ For distribution, run `npm run release:windows` with the Rust toolchain recorded
 
 Use the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.md) to check the file picker, opening from File Explorer, and rendering without an internet connection. It includes GitHub Flavored Markdown, a flowchart with nested groups, a sequence diagram, and an invalid Mermaid block.
 
+## Release versioning
+
+QuickOpenMD follows [Semantic Versioning](https://semver.org/) from its initial `0.1.0` version. During initial development, increment the patch for compatible fixes and the minor for features or breaking changes. Use `1.0.0` to mark the first stable release. After that, increment the major for breaking changes to documented behavior, the minor for compatible features, and the patch for compatible fixes.
+
+1. Run `npm version 0.1.1 --no-git-tag-version`, substituting the version you chose. This updates the npm manifest and lockfile. If the version includes `+build` metadata, restore that suffix in the manifest and both npm lockfile version fields after npm removes it.
+2. Set the same version in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, then run `cargo update --workspace --manifest-path src-tauri/Cargo.toml` to update the Cargo lockfile. Check the lockfile diff for dependency changes.
+3. Update the [license review](licenses/review.json) following [AGENTS.md](AGENTS.md), then run `npm run licenses:check` and `npm test`.
+4. Run `npm run version:check -- v0.1.1` with the intended tag to check it against the manifests and lockfiles. Build the ZIP with `npm run release:windows -- v0.1.1` using that same tag. Tag the release commit with the validated tag.
+
 ## License
 
 The original project source and assets are available under the [MIT License](LICENSE). See the [third-party license notices](THIRD-PARTY-NOTICES.txt) for the applicable terms and source-code information.
