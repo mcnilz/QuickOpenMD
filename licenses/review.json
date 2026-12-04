@@ -1,9 +1,9 @@
 {
   "assessment": {
-    "for": "3e2b9c7a6aca25557953d6dc11c8f5af8a0f01dcc91b798613899352536b67ca",
+    "for": "39bd3b2971e7e5c701c0d546b1bc972f3b90dd3949a9aa71574618b9319adaca",
     "notices": "unchanged",
-    "finding": "Compared the monitored inputs and release packaging changes with the reviewed versions. The npm manifest adds only a first-party version check that uses Node.js built-ins and Cargo. Both lockfiles, the Rust toolchain, frontend inventory, and bundled source archives are identical to the reviewed inputs.",
-    "unchangedReason": "Version validation leaves the shipped third-party components, license terms, and source obligations unchanged."
+    "finding": "Reviewed the Windows 2022 GitHub Actions workflow, the release license and bundled notices for Node.js 26.14.0, and the original source archives for actions/checkout v7.0.1 and actions/setup-node v7.2.0 at the pinned commits. Both actions use MIT, with 24 and 59 locked runtime packages respectively. The upstream notice records cover those packages, including the MIT texts for entries classified as other. The runner tools and action bundles are used only during the build and publication. The reviewed Rust compiler, locked application dependencies, frontend inventory, WebView2 Loader, and source archives are unchanged.",
+    "unchangedReason": "The workflow invokes the existing packaging command and ships the same third-party components and accompanying source archives."
   },
   "inputs": {
     "package.json": "b406fefb15b978e822527dda490a461d132857fe973421aadcd1a8454ca51d2a",
@@ -12,6 +12,7 @@
     "src-tauri/Cargo.lock": "7b2b7fcf0837cf3c5f6b3fed42903ce964ea9a6a1657651adbe16574c02bd866",
     "src-tauri/tauri.conf.json": "e16728a299a394b0e4d436572cf2c6451d38db3fce575997cf62a3993a2c0c84",
     "vite.config.ts": "033218e655a23ed67ccfaa549f632727cac348a885c1a73c714c7f6817517031",
+    ".github/workflows/release-windows.yml": "1818af6e476632f10d9b6a09a2930458602a177d40f8bbf0ca53a8c0ada92d44",
     "THIRD-PARTY-NOTICES.txt": "2ed455f644f2dc698b797e539c32f5996d408ff276a0b9414b4cd7e0aa517b17"
   },
   "rust": {

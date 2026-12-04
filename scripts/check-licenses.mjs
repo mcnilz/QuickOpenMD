@@ -10,6 +10,7 @@ const inputPaths = [
   "src-tauri/Cargo.lock",
   "src-tauri/tauri.conf.json",
   "vite.config.ts",
+  ".github/workflows/release-windows.yml",
   noticePath,
 ];
 

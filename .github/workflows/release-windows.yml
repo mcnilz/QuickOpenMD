@@ -1,0 +1,97 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+
+      - name: Install reviewed Rust toolchain
+        shell: pwsh
+        run: |
+          $rust = (Get-Content -Raw -LiteralPath 'licenses/review.json' | ConvertFrom-Json).rust
+          $toolchain = "$($rust.version)-$($rust.target)"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = node scripts/check-versions.mjs --json $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $release = $metadata | ConvertFrom-Json
+          "version=$($release.version)" >> $env:GITHUB_OUTPUT
+          "target=$($release.targetDirectory)" >> $env:GITHUB_OUTPUT
+
+      - name: Install npm dependencies
+        run: npm.cmd ci
+
+      - name: Check licenses
+        run: npm.cmd run licenses:check
+
+      - name: Run frontend tests
+        run: npm.cmd test
+
+      - name: Run Rust tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Package and verify the Windows release
+        id: package
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          CARGO_TARGET_PATH: ${{ steps.version.outputs.target }}
+        run: |
+          npm.cmd run release:windows -- $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $executable = Join-Path $env:CARGO_TARGET_PATH 'release/QuickOpenMD.exe'
+          $zip = Join-Path $env:CARGO_TARGET_PATH "distribution/QuickOpenMD-$env:RELEASE_VERSION-windows-x64.zip"
+          & ./scripts/check-windows-release.ps1 -ZipPath $zip -ExecutablePath $executable
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Publish and verify the GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $prerelease = @()
+          if ($tag.Split('+')[0].Contains('-')) { $prerelease = @('--prerelease') }
+          gh release create $tag $env:RELEASE_ZIP --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes @prerelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hash = (Get-FileHash -LiteralPath $env:RELEASE_ZIP).Hash
+          $encodedTag = [Uri]::EscapeDataString($tag)
+          $releaseJson = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$encodedTag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $release = $releaseJson | ConvertFrom-Json
+          $asset = $release.assets | Where-Object { $_.state -eq 'uploaded' -and $_.digest -eq "sha256:$hash" }
+          if ($release.draft -or !$asset) { throw "GitHub Release $tag is missing the verified Windows ZIP." }
+
+          $download = Join-Path $env:RUNNER_TEMP 'downloaded-quickopenmd.zip'
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $asset.name --output $download
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $download).Hash -ne $hash) { throw 'Downloaded release ZIP does not match the build.' }
+          Write-Host "Verified downloadable Windows ZIP at $($asset.browser_download_url)"
