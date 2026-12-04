@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "@playwright/test";
 
@@ -20,20 +20,37 @@ await new Promise((close) => probe.close(close));
 
 const temp = realpathSync(tmpdir());
 const profile = mkdtempSync(join(temp, "quick-open-md-release-"));
-const app = spawn(resolve(executable), {
-  windowsHide: true,
-  stdio: "ignore",
-  env: {
-    ...process.env,
-    WEBVIEW2_USER_DATA_FOLDER: profile,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`,
-  },
-});
-let launchError;
-app.on("error", (error) => { launchError = error; });
-
+const browserFlags = `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`;
+const applicationName = basename(executable);
+const policyRoot = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2";
+const appliedPolicies = [];
+let app;
 let browser;
 try {
+  // Elevated WebView2 processes use machine policy for these overrides.
+  if (process.env.RUNNER_ENVIRONMENT === "github-hosted") {
+    for (const [setting, value] of [["AdditionalBrowserArguments", browserFlags], ["UserDataFolder", profile]]) {
+      const key = `${policyRoot}\\${setting}`;
+      if (spawnSync("reg.exe", ["query", key, "/v", applicationName, "/reg:64"], { stdio: "ignore" }).status === 0) {
+        throw new Error(`The hosted runner already has a WebView2 ${setting} policy for ${applicationName}.`);
+      }
+      execFileSync("reg.exe", ["add", key, "/v", applicationName, "/t", "REG_SZ", "/d", value, "/f", "/reg:64"]);
+      appliedPolicies.push(key);
+    }
+  }
+
+  app = spawn(resolve(executable), {
+    windowsHide: true,
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: browserFlags,
+    },
+  });
+  let launchError;
+  app.on("error", (error) => { launchError = error; });
+
   const endpoint = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 20000;
   while (true) {
@@ -67,10 +84,13 @@ try {
   try {
     await browser?.close();
   } finally {
-    if (app.pid && app.exitCode === null && app.signalCode === null) {
+    if (app?.pid && app.exitCode === null && app.signalCode === null) {
       const exited = once(app, "exit");
       app.kill();
       await Promise.race([exited, delay(2500)]);
+    }
+    for (const key of appliedPolicies) {
+      execFileSync("reg.exe", ["delete", key, "/v", applicationName, "/f", "/reg:64"]);
     }
     if (dirname(realpathSync(profile)) === temp) {
       rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

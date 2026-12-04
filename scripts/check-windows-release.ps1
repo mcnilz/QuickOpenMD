@@ -1,14 +1,9 @@
-param(
-    [Parameter(Mandatory)][string]$ZipPath,
-    [Parameter(Mandatory)][string]$ExecutablePath
-)
+param([Parameter(Mandatory)][string]$ZipPath)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$executable = (Get-Item -LiteralPath $ExecutablePath).FullName
 $review = Get-Content -Raw -LiteralPath (Join-Path $root 'licenses/review.json') | ConvertFrom-Json
 $expected = @{
-    'QuickOpenMD.exe' = (Get-FileHash -LiteralPath $executable).Hash
     'LICENSE' = (Get-FileHash -LiteralPath (Join-Path $root 'LICENSE')).Hash
     'THIRD-PARTY-NOTICES.txt' = (Get-FileHash -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.txt')).Hash
 }
@@ -17,25 +12,35 @@ foreach ($source in $review.sourceArchives) {
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $ZipPath).FullName)
+$staging = [IO.Directory]::CreateTempSubdirectory('quick-open-md-release-')
+$executable = Join-Path $staging.FullName 'QuickOpenMD.exe'
 try {
-    if ($archive.Entries.Count -ne $expected.Count) { throw 'Unexpected release ZIP entry count.' }
-    foreach ($name in $expected.Keys) {
-        $entry = $archive.GetEntry($name)
-        if (!$entry) { throw "Missing release ZIP entry $name." }
-        $stream = $entry.Open()
-        try {
-            if ((Get-FileHash -InputStream $stream).Hash -ne $expected[$name]) {
-                throw "Checksum mismatch for release ZIP entry $name."
+    $archive = [IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $ZipPath).FullName)
+    try {
+        $application = $archive.GetEntry('QuickOpenMD.exe')
+        if (!$application) { throw 'Missing release ZIP entry QuickOpenMD.exe.' }
+        if ($archive.Entries.Count -ne ($expected.Count + 1)) { throw 'Unexpected release ZIP entry count.' }
+        foreach ($name in $expected.Keys) {
+            $entry = $archive.GetEntry($name)
+            if (!$entry) { throw "Missing release ZIP entry $name." }
+            $stream = $entry.Open()
+            try {
+                if ((Get-FileHash -InputStream $stream).Hash -ne $expected[$name]) {
+                    throw "Checksum mismatch for release ZIP entry $name."
+                }
+            } finally {
+                $stream.Dispose()
             }
-        } finally {
-            $stream.Dispose()
         }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($application, $executable)
+    } finally {
+        $archive.Dispose()
     }
-} finally {
-    $archive.Dispose()
-}
-Write-Host "Verified all $($expected.Count) release ZIP entries."
 
-& node (Join-Path $PSScriptRoot 'check-packaged-licenses.mjs') $executable
-if ($LASTEXITCODE -ne 0) { throw 'The packaged license dialog check failed.' }
+    Write-Host "Verified all $($expected.Count + 1) release ZIP entries."
+    & node (Join-Path $PSScriptRoot 'check-packaged-licenses.mjs') $executable
+    if ($LASTEXITCODE -ne 0) { throw 'The packaged license dialog check failed.' }
+} finally {
+    if (Test-Path -LiteralPath $executable) { Remove-Item -LiteralPath $executable }
+    Remove-Item -LiteralPath $staging.FullName
+}

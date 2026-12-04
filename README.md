@@ -12,7 +12,7 @@ QuickOpenMD is a portable, offline Markdown viewer for Windows. It opens local `
 
 ## Quick start on Windows
 
-1. Open [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases) and download the `QuickOpenMD-<version>-windows-x64.zip` asset.
+1. Open [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases) and download the Windows x64 ZIP under **Assets**.
 2. Extract the ZIP to a folder of your choice. Install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download) if Windows does not already have it.
 3. Run `QuickOpenMD.exe`. Press `Ctrl+O` to pick a Markdown file or drop a file into the window.
 
