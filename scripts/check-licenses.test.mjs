@@ -14,6 +14,7 @@ test("the license check requires current evidence for dependency changes", () =>
   const reviewName = "licenses/review.json";
   const reviewPath = join(fixture, reviewName);
   const lockPath = join(fixture, "package-lock.json");
+  const noticePath = join(fixture, "THIRD-PARTY-NOTICES.txt");
   const review = JSON.parse(readFileSync(join(project, reviewName), "utf8"));
   const check = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: fixture, encoding: "utf8" });
   const assessedInputs = () => JSON.parse(check("--inputs").stdout).assessmentFor;
@@ -22,6 +23,8 @@ test("the license check requires current evidence for dependency changes", () =>
     for (const file of [...Object.keys(review.inputs), reviewName]) {
       cpSync(join(project, file), join(fixture, file));
     }
+    const windowsNotices = readFileSync(noticePath, "utf8").replace(/\r?\n/g, "\r\n");
+    writeFileSync(noticePath, windowsNotices);
 
     const baseline = check();
     assert.equal(baseline.status, 0, baseline.stderr);
@@ -64,10 +67,10 @@ test("the license check requires current evidence for dependency changes", () =>
     const reviewedUnchanged = check();
     assert.equal(reviewedUnchanged.status, 0, reviewedUnchanged.stderr);
 
-    const noticePath = join(fixture, "THIRD-PARTY-NOTICES.txt");
     const updatedNotices = readFileSync(noticePath, "utf8") + "\nReviewed test fixture.\n";
     writeFileSync(noticePath, updatedNotices);
-    review.inputs["THIRD-PARTY-NOTICES.txt"] = createHash("sha256").update(updatedNotices).digest("hex");
+    const normalizedNotices = updatedNotices.replace(/\r\n/g, "\n");
+    review.inputs["THIRD-PARTY-NOTICES.txt"] = createHash("sha256").update(normalizedNotices).digest("hex");
     review.assessment = {
       for: assessedInputs(),
       notices: "updated",
