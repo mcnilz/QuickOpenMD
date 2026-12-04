@@ -33,7 +33,7 @@ npm run tauri -- build -- --locked
 
 The portable executable from a regular build is `src-tauri/target/release/QuickOpenMD.exe`. Run `npm run tauri -- dev` to open the development window.
 
-For distribution, run `npm run release:windows` with the Rust toolchain recorded in the [license review](licenses/review.json). The command builds the Windows x64 executable and writes `QuickOpenMD-<version>-windows-x64.zip` under the Cargo target directory's `distribution` folder. The ZIP contains `QuickOpenMD.exe`, the project license, third-party notices, and the required accompanying source archives. Upload that ZIP as the Windows release asset.
+For distribution, follow [Release versioning](#release-versioning) and use the Rust toolchain recorded in the [license review](licenses/review.json). The packaging command builds the Windows x64 executable and writes `QuickOpenMD-<version>-windows-x64.zip` under the Cargo target directory's `distribution` folder. The ZIP contains `QuickOpenMD.exe`, the project license, third-party notices, and the required accompanying source archives. Upload that ZIP as the Windows release asset.
 
 Use the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.md) to check the file picker, opening from File Explorer, and rendering without an internet connection. It includes GitHub Flavored Markdown, a flowchart with nested groups, a sequence diagram, and an invalid Mermaid block.
 

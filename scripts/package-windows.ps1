@@ -13,8 +13,9 @@ function Get-Sha256([string]$Path) {
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    $version = & node scripts/check-versions.mjs @args
+    $releaseMetadata = & node scripts/check-versions.mjs --json @args
     if ($LASTEXITCODE -ne 0) { throw 'Version verification failed.' }
+    $release = $releaseMetadata | ConvertFrom-Json
 
     $review = Get-Content -LiteralPath 'licenses/review.json' -Raw | ConvertFrom-Json
     & node scripts/check-licenses.mjs
@@ -26,9 +27,7 @@ try {
         throw "The Windows release requires the reviewed Rust $($review.rust.version) toolchain for $($review.rust.target)."
     }
 
-    $metadata = & cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml
-    if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Cargo target directory.' }
-    $target = ($metadata | ConvertFrom-Json).target_directory
+    $target = $release.targetDirectory
     $output = Join-Path $target 'distribution'
     $appName = 'QuickOpenMD'
     $executableName = "$appName.exe"
@@ -78,7 +77,7 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $output | Out-Null
-    $zip = Join-Path $output "$appName-$version-windows-x64.zip"
+    $zip = Join-Path $output "$appName-$($release.version)-windows-x64.zip"
     $temporaryZip = "$zip.$([Guid]::NewGuid().ToString('N')).tmp"
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem

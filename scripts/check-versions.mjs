@@ -1,14 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
+import { parseArgs } from "node:util";
 
 const cargoManifest = "src-tauri/Cargo.toml";
 const cargoLock = "src-tauri/Cargo.lock";
 
 try {
-  const [tag, ...extraArgs] = process.argv.slice(2);
+  const { values, positionals: [tag, ...extraArgs] } = parseArgs({
+    options: { json: { type: "boolean" } },
+    allowPositionals: true,
+  });
   if (extraArgs.length > 0) {
-    throw new Error("Usage: npm run version:check -- [v<version>]");
+    throw new Error("Usage: npm run version:check -- [--json] [v<version>]");
   }
 
   // Cargo parses the manifest version as SemVer. Compare the other versions to that exact string.
@@ -40,7 +44,7 @@ try {
     }
   }
 
-  console.log(version);
+  console.log(values.json ? JSON.stringify({ version, targetDirectory: metadata.target_directory }) : version);
 } catch (error) {
   console.error(`Version check failed. ${error.message}`);
   process.exitCode = 1;
