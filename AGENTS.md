@@ -2,6 +2,10 @@
 
 Use English for all project content, including app labels and messages, documentation, issues, and release notes.
 
+# GitHub Actions
+
+For CI security, use only GitHub-hosted runners with GitHub-published images for all GitHub Actions jobs.
+
 # Dependency licensing
 
 Review additions, updates, removals, and replacements in dependency manifests, lockfiles, vendored code, bundled assets, and the Windows release toolchain. Check direct and transitive dependencies plus code inside prebuilt bundles.

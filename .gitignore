@@ -3,6 +3,7 @@
 /test-results/
 /playwright-report/
 /.toolchain/
+/.scratch/
 /rustup-init.exe
 /src-tauri/target/
 /src-tauri/gen/
