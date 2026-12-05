@@ -95,7 +95,7 @@ Pass the intended release tag for the checkout. The command prints the path to t
 
 To verify the archive, extract it on a Linux system with the documented runtime libraries and run the extracted `./QuickOpenMD` as a regular user. Open the sample document with `Ctrl+O`, confirm that Markdown and Mermaid render, then open **Third-Party Licenses** and check that the viewer displays the notices.
 
-## Cutting a Windows release
+## Cutting a release
 
 QuickOpenMD follows [Semantic Versioning](https://semver.org/) from its initial `0.1.0` version. During initial development, increment the patch for compatible fixes and the minor for features or breaking changes. Use `1.0.0` to mark the first stable release. After that, increment the major for breaking changes to documented behavior, the minor for compatible features, and the patch for compatible fixes.
 
@@ -103,11 +103,11 @@ For the initial `v0.1.0` release, start at step 3 and use `v0.1.0` in the comman
 
 1. Run `npm version 0.1.1 --no-git-tag-version`, substituting the version you chose. This updates the npm manifest and lockfile. If the version includes `+build` metadata, restore that suffix in the manifest and both npm lockfile version fields after npm removes it.
 2. Set the same version in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, then run `cargo update --workspace --manifest-path src-tauri/Cargo.toml` to update the Cargo lockfile. Check the lockfile diff for dependency changes.
-3. Update the [license review](licenses/review.json) following [AGENTS.md](AGENTS.md). Use the Rust toolchain recorded there and run `npm run licenses:check`, `npm test`, and `npm run version:check -- v0.1.1` with the intended tag. To build the ZIP locally, run `npm run release:windows -- v0.1.1`. The ZIP appears in the Cargo target directory's `distribution` folder.
+3. Update the [license review](licenses/review.json) following [AGENTS.md](AGENTS.md). Use the reviewed Rust toolchain and run `npm run licenses:check`, `npm test`, and `npm run version:check -- v0.1.1` with the intended tag. To build the archives locally, run `npm run release:windows -- v0.1.1` on Windows and `npm run release:linux -- v0.1.1` on Linux. Both commands write to the Cargo target directory's `distribution` folder.
 4. Commit the release changes, then tag that commit with `git tag -a v0.1.1 -m "QuickOpenMD 0.1.1"` and push the tag with `git push origin v0.1.1`.
-5. Check the [Release Windows x64 workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release-windows.yml). It validates the tag, runs tests, verifies the ZIP and the executable's license dialog, then publishes the GitHub Release and downloads the ZIP to confirm it matches the build. Open the corresponding release and check its **Assets** list for the Windows x64 ZIP.
+5. Check the [Release QuickOpenMD workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release.yml). Both build jobs must pass before the publication job publishes the GitHub Release. The publication job downloads both assets and verifies their checksums. Confirm that the release's **Assets** list includes the Windows x64 ZIP and Linux x64 `tar.gz` for the tag.
 
-The ZIP includes the executable, project license, third-party notices, and the required source archives.
+Both archives include the executable, project license, third-party notices, and the required source archives.
 
 ## License
 

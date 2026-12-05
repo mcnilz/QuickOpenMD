@@ -1,0 +1,179 @@
+name: Release QuickOpenMD
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build and verify Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+
+      - name: Install reviewed Rust toolchain
+        shell: pwsh
+        run: |
+          $rust = (Get-Content -Raw -LiteralPath 'licenses/review.json' | ConvertFrom-Json).rust
+          $toolchain = "$($rust.version)-$($rust.target)"
+          rustup toolchain install $toolchain --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
+
+      - name: Validate release version
+        run: node scripts/check-versions.mjs $env:GITHUB_REF_NAME
+
+      - name: Install npm dependencies
+        run: npm.cmd ci
+
+      - name: Check licenses
+        run: npm.cmd run licenses:check
+
+      - name: Run frontend tests
+        run: npm.cmd test
+
+      - name: Run Rust tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Package and verify the Windows release
+        id: package
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio with x64 C++ tools is required.' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -winsdk=10.0.26100.0'
+          Write-Host "MSVC $env:VCToolsVersion, Windows SDK $env:WindowsSDKVersion"
+
+          $packageOutput = npm.cmd run --silent release:windows -- $env:GITHUB_REF_NAME
+          $packageExit = $LASTEXITCODE
+          $packageOutput | Write-Host
+          if ($packageExit -ne 0) { exit $packageExit }
+          $zip = $packageOutput | Select-Object -Last 1
+          & ./scripts/check-windows-release.ps1 -ZipPath $zip
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Save verified Windows archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  linux:
+    name: Build and verify Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils file \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev \
+            librsvg2-dev fonts-dejavu-core
+          gcc --version
+          getconf GNU_LIBC_VERSION
+
+      - name: Install reviewed Rust toolchain
+        run: |
+          toolchain=$(node -p 'const {rust, linux} = require("./licenses/review.json"); `${rust.version}-${linux.target}`')
+          rustup toolchain install "$toolchain" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+      - name: Validate release version
+        run: node scripts/check-versions.mjs "$GITHUB_REF_NAME"
+
+      - name: Install npm and browser test dependencies
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Check licenses
+        run: npm run licenses:check
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Run Rust tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Package and verify the Linux release
+        id: package
+        run: |
+          archive=$(npm run --silent release:linux -- "$GITHUB_REF_NAME" | tee /dev/stderr | tail -n 1)
+          python3 scripts/check-linux-release.py "$archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Save verified Linux archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish and verify the GitHub Release
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+
+      - name: Get verified Windows archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: release-artifacts/windows
+
+      - name: Get verified Linux archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64
+          path: release-artifacts/linux
+
+      - name: Publish and verify both download assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/publish-release.mjs release-artifacts

@@ -11,7 +11,9 @@ const inputPaths = [
   "src-tauri/tauri.conf.json",
   "vite.config.ts",
   "scripts/package-linux.mjs",
-  ".github/workflows/release-windows.yml",
+  "scripts/check-linux-release.py",
+  "scripts/publish-release.mjs",
+  ".github/workflows/release.yml",
   noticePath,
 ];
 
