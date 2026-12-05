@@ -12,7 +12,8 @@ use tauri::{AppHandle, Manager, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
-const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DOCUMENT_MIB: u64 = 10;
+const MAX_DOCUMENT_BYTES: u64 = MAX_DOCUMENT_MIB * 1024 * 1024;
 
 pub(crate) struct OpenRequest {
     label: String,
@@ -236,7 +237,6 @@ pub(crate) struct DocumentView {
 struct DocumentPath {
     requested: PathBuf,
     canonical: Option<PathBuf>,
-    watch: Option<DocumentWatch>,
 }
 
 impl DocumentPath {
@@ -246,7 +246,6 @@ impl DocumentPath {
         Self {
             requested,
             canonical,
-            watch: None,
         }
     }
 
@@ -257,31 +256,13 @@ impl DocumentPath {
                 .as_ref()
                 .is_some_and(|path| other.canonical.as_ref() == Some(path))
     }
-
-    fn watch_paths(&self) -> Vec<PathBuf> {
-        // Watch the directory entry as well as a symlink's resolved target, if different.
-        let mut paths: Vec<_> = self.canonical.iter().cloned().collect();
-        if let (Some(parent), Some(name)) = (self.requested.parent(), self.requested.file_name()) {
-            let directory = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            if let Ok(parent) = fs::canonicalize(directory) {
-                let entry = parent.join(name);
-                if !paths.contains(&entry) {
-                    paths.push(entry);
-                }
-            }
-        }
-        paths
-    }
 }
 
 struct ActiveDocument {
     path: DocumentPath,
     document: Document,
     oversized: bool,
+    watch: Option<DocumentWatch>,
 }
 
 enum OpenPrompt {
@@ -404,16 +385,18 @@ impl OpenRequests {
         }
     }
 
-    fn finish(&mut self, request: u64, result: Result<(DocumentPath, String), String>) {
+    fn finish(
+        &mut self,
+        request: u64,
+        result: Result<(DocumentPath, String), String>,
+        watch: Option<DocumentWatch>,
+    ) {
         if request != self.latest {
             return;
         }
 
         match result {
             Ok((path, text)) => {
-                if let Some(watch) = &path.watch {
-                    watch.activate();
-                }
                 let position = match &self.navigation {
                     Navigation::Direct => {
                         self.history.clear();
@@ -431,7 +414,7 @@ impl OpenRequests {
                     Navigation::Back => self.history.pop().map(|entry| entry.position),
                 };
                 let name = filename(&path.requested);
-                self.active_document = Some(ActiveDocument {
+                let active = self.active_document.insert(ActiveDocument {
                     path,
                     document: Document {
                         id: request,
@@ -440,7 +423,11 @@ impl OpenRequests {
                         position,
                     },
                     oversized: false,
+                    watch,
                 });
+                if let Some(watch) = &active.watch {
+                    watch.activate();
+                }
                 self.error = None;
             }
             Err(message) => {
@@ -455,7 +442,7 @@ impl OpenRequests {
         self.publish();
     }
 
-    fn refresh(&mut self, id: u64, result: &Result<String, ReadError>) {
+    fn refresh(&mut self, id: u64, canonical: Option<PathBuf>, result: Result<String, ReadError>) {
         let Some(active) = self
             .active_document
             .as_mut()
@@ -463,10 +450,11 @@ impl OpenRequests {
         else {
             return;
         };
+        active.path.canonical = canonical;
         match result {
-            Ok(text) if active.oversized || *text != active.document.text => {
+            Ok(text) if active.oversized || text != active.document.text => {
                 active.oversized = false;
-                active.document.text.clone_from(text);
+                active.document.text = text;
             }
             Err(ReadError::TooLarge) if !active.oversized => active.oversized = true,
             _ => return,
@@ -483,8 +471,10 @@ impl OpenRequests {
             error: self.error.clone(),
             refresh_warning: self.active_document.as_ref().and_then(|active| {
                 active.oversized.then(|| {
-                    "The file exceeds the 10 MiB size limit. The displayed version is out of date."
-                        .into()
+                    format!(
+                        "{} The displayed version is out of date.",
+                        size_limit_message()
+                    )
                 })
             }),
             dropped_file: match &self.prompt {
@@ -564,8 +554,11 @@ pub(crate) fn choose_markdown(window: WebviewWindow) {
                 Ok(path) => read_document(&handle, request, path),
                 Err(_) => {
                     if let Some(requests) = viewer_windows(&handle).pending_request(&request) {
-                        requests
-                            .finish(request.id, Err("The selected file path is invalid.".into()));
+                        requests.finish(
+                            request.id,
+                            Err("The selected file path is invalid.".into()),
+                            None,
+                        );
                     }
                 }
             }
@@ -735,16 +728,19 @@ pub(crate) fn focus_window(window: &WebviewWindow) {
 fn load_into_destination(
     app: &AppHandle,
     request: &OpenRequest,
-    mut path: DocumentPath,
+    path: DocumentPath,
     source: Option<&NewWindowSource>,
 ) -> OpenOutcome {
     if let Err(outcome) = viewer_windows(app).destination_for(app, request, &path) {
         return outcome;
     }
 
-    if let Some(watcher) = app.state::<Option<DocumentWatcher>>().inner() {
-        path.watch = watcher.watch(path.watch_paths(), (request.label.clone(), request.id));
-    }
+    let watch = app
+        .state::<Option<DocumentWatcher>>()
+        .as_ref()
+        .and_then(|watcher| {
+            watcher.watch(path.requested.clone(), (request.label.clone(), request.id))
+        });
     let result = read_markdown(&path.requested).map_err(|error| error.message(&path.requested));
     let mut viewers = viewer_windows(app);
     // Another request may have finished opening this file while it was being read.
@@ -756,7 +752,7 @@ fn load_into_destination(
         viewers.report_new_window_error(source, message.clone());
         return OpenOutcome::DiscardDestination;
     }
-    requests.finish(request.id, result.map(|text| (path, text)));
+    requests.finish(request.id, result.map(|text| (path, text)), watch);
     OpenOutcome::KeepDestination
 }
 
@@ -811,16 +807,21 @@ enum ReadError {
     Io(io::Error),
 }
 
+fn size_limit_message() -> String {
+    format!("The file exceeds the {MAX_DOCUMENT_MIB} MiB size limit.")
+}
+
 impl ReadError {
     fn message(&self, path: &Path) -> String {
         let reason = match self {
-            Self::TooLarge => "The file exceeds the 10 MiB size limit.",
+            Self::TooLarge => size_limit_message(),
             Self::Io(error) => match error.kind() {
                 io::ErrorKind::NotFound => "The file was not found.",
                 io::ErrorKind::PermissionDenied => "Access was denied.",
                 io::ErrorKind::InvalidData => "The file is not valid UTF-8 text.",
                 _ => "Could not read the file.",
-            },
+            }
+            .into(),
         };
         format!("{} – {reason}", path.display())
     }
@@ -855,7 +856,7 @@ fn read_text(reader: impl Read) -> Result<String, ReadError> {
 pub(crate) fn watch_documents(app: &AppHandle) {
     let handle = app.clone();
     app.manage(
-        DocumentWatcher::start(move |(label, id)| {
+        DocumentWatcher::start(move |(label, id), canonical| {
             let path = viewer_windows(&handle)
                 .windows
                 .get(label)
@@ -865,7 +866,7 @@ pub(crate) fn watch_documents(app: &AppHandle) {
             if let Some(path) = path {
                 let result = read_markdown(&path);
                 if let Some(requests) = viewer_windows(&handle).windows.get_mut(label) {
-                    requests.refresh(*id, &result);
+                    requests.refresh(*id, canonical, result);
                 }
             }
         })
@@ -911,14 +912,15 @@ mod tests {
         requests.finish(
             id,
             Ok((DocumentPath::new("chapter.md"), "# Chapter".into())),
+            None,
         );
 
-        requests.refresh(id, &Err(ReadError::TooLarge));
+        requests.refresh(id, None, Err(ReadError::TooLarge));
         let oversized = requests.view();
         assert_eq!(oversized.document.unwrap().text, "# Chapter");
         assert!(oversized.refresh_warning.unwrap().contains("10 MiB"));
 
-        requests.refresh(id, &Ok("# Chapter".into()));
+        requests.refresh(id, None, Ok("# Chapter".into()));
         let recovered = requests.view();
         assert!(recovered.refresh_warning.is_none());
         assert_eq!(recovered.document.unwrap().id, id);
@@ -934,7 +936,7 @@ mod tests {
         assert!(requests.view().dropped_file.is_none());
         let (id, path) = open.expect("The drop opens directly");
         let text = read_markdown(&path.requested).unwrap();
-        requests.finish(id, Ok((path, text)));
+        requests.finish(id, Ok((path, text)), None);
         assert_eq!(
             requests.view().document.unwrap().name,
             "Markdown sample 世界.md"
@@ -990,10 +992,11 @@ mod tests {
         requests.finish(
             home,
             Ok((DocumentPath::new("Overview.md"), "# Overview".into())),
+            None,
         );
 
         let missing = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
-        requests.finish(missing, Err("The file was not found.".into()));
+        requests.finish(missing, Err("The file was not found.".into()), None);
         assert_eq!(requests.view().document.unwrap().id, home);
         assert!(requests.begin_back(home).is_none());
 
@@ -1010,17 +1013,19 @@ mod tests {
                 DocumentPath::new("Intermediate.md"),
                 "# Intermediate".into(),
             )),
+            None,
         );
         let target = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
         requests.finish(
             target,
             Ok((DocumentPath::new("Destination.md"), "# Destination".into())),
+            None,
         );
         assert!(requests.begin_back(home).is_none());
 
         let (failed_back, path) = requests.begin_back(target).expect("The reader can go back");
         assert_eq!(path, Path::new("Intermediate.md"));
-        requests.finish(failed_back, Err("The file was not found.".into()));
+        requests.finish(failed_back, Err("The file was not found.".into()), None);
         assert_eq!(requests.view().document.unwrap().id, target);
         assert!(requests.view().error.is_some());
 
@@ -1031,6 +1036,7 @@ mod tests {
         requests.finish(
             back,
             Ok((DocumentPath::new(path), "# Updated overview".into())),
+            None,
         );
         let previous = requests.view().document.unwrap();
         assert_eq!(previous.text, "# Updated overview");
@@ -1046,11 +1052,23 @@ mod tests {
     fn going_back_can_continue_after_focusing_a_document_in_another_window() {
         let mut requests = OpenRequests::default();
         let first = requests.begin(Navigation::Direct);
-        requests.finish(first, Ok((DocumentPath::new("First.md"), String::new())));
+        requests.finish(
+            first,
+            Ok((DocumentPath::new("First.md"), String::new())),
+            None,
+        );
         let second = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
-        requests.finish(second, Ok((DocumentPath::new("Second.md"), String::new())));
+        requests.finish(
+            second,
+            Ok((DocumentPath::new("Second.md"), String::new())),
+            None,
+        );
         let third = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
-        requests.finish(third, Ok((DocumentPath::new("Third.md"), String::new())));
+        requests.finish(
+            third,
+            Ok((DocumentPath::new("Third.md"), String::new())),
+            None,
+        );
 
         let (_, previous) = requests.begin_back(third).unwrap();
         assert_eq!(previous, Path::new("Second.md"));
@@ -1068,6 +1086,7 @@ mod tests {
         requests.finish(
             source_document,
             Ok((DocumentPath::new("Source.md"), String::new())),
+            None,
         );
         let pending = requests.begin(Navigation::FollowLink(ReadingPosition::default()));
         let source = requests.new_window_source("main");
@@ -1079,6 +1098,7 @@ mod tests {
         requests.finish(
             pending,
             Ok((DocumentPath::new("Destination.md"), String::new())),
+            None,
         );
         requests.report_new_window_error(&source, message.into());
         assert_eq!(requests.view().document.unwrap().id, pending);
@@ -1100,7 +1120,7 @@ mod tests {
         };
 
         let baseline = requests.begin(Navigation::Direct);
-        requests.finish(baseline, Ok(document("Previous.md")));
+        requests.finish(baseline, Ok(document("Previous.md")), None);
         assert_eq!(
             updates.try_recv().unwrap().document.unwrap().name,
             "Previous.md"
@@ -1108,8 +1128,8 @@ mod tests {
 
         let older = requests.begin(Navigation::Direct);
         let newer = requests.begin(Navigation::Direct);
-        requests.finish(newer, Err("The new file was not found.".into()));
-        requests.finish(older, Ok(document("Too late.md")));
+        requests.finish(newer, Err("The new file was not found.".into()), None);
+        requests.finish(older, Ok(document("Too late.md")), None);
         let failed_open = updates.try_recv().unwrap();
         assert_eq!(failed_open.document.unwrap().name, "Previous.md");
         assert_eq!(
@@ -1120,23 +1140,23 @@ mod tests {
         let older_success = requests.begin(Navigation::Direct);
         let older_error = requests.begin(Navigation::Direct);
         let newer = requests.begin(Navigation::Direct);
-        requests.finish(newer, Ok(document("Current.markdown")));
-        requests.finish(older_success, Ok(document("Too late.md")));
-        requests.finish(older_error, Err("Late read error".into()));
+        requests.finish(newer, Ok(document("Current.markdown")), None);
+        requests.finish(older_success, Ok(document("Too late.md")), None);
+        requests.finish(older_error, Err("Late read error".into()), None);
         let successful_open = updates.try_recv().unwrap();
         assert_eq!(successful_open.document.unwrap().name, "Current.markdown");
         assert!(successful_open.error.is_none());
         assert!(updates.try_recv().is_err());
 
-        requests.refresh(baseline, &Ok("Late change".into()));
-        requests.refresh(newer, &Ok(String::new()));
+        requests.refresh(baseline, None, Ok("Late change".into()));
+        requests.refresh(newer, None, Ok(String::new()));
         assert!(updates.try_recv().is_err());
 
-        requests.refresh(newer, &Ok("Saved change".into()));
+        requests.refresh(newer, None, Ok("Saved change".into()));
         let refreshed = updates.try_recv().unwrap().document.unwrap();
         assert_eq!(refreshed.id, newer);
         assert_eq!(refreshed.text, "Saved change");
-        requests.refresh(newer, &Ok("Saved change".into()));
+        requests.refresh(newer, None, Ok("Saved change".into()));
         assert!(updates.try_recv().is_err());
     }
 }
