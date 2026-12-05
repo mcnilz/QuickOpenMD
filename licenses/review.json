@@ -1,24 +1,46 @@
 {
   "assessment": {
-    "for": "16998aa99855f9852247fadba287ac3bdbb6ba25ccf2718955383209526853a6",
-    "notices": "unchanged",
-    "finding": "Reviewed the release license and bundled notices for Node.js 26.14.0 and the original source archives for actions/checkout v7.0.1 and actions/setup-node v7.2.0 at the pinned commits. Both actions use MIT, with 24 and 59 locked runtime packages respectively. The upstream notice records cover those packages, including the MIT texts for entries classified as other. The published Windows Server 2022 runner image 20261123.376.1 lists the Visual Studio x64 C++ component 17.14.36510.44, Windows SDK 10.1.26100.9457 with SDK target 10.0.26100.0, and GitHub CLI 2.105.0 (MIT). The build selects that SDK target and logs the actual MSVC and SDK versions. Local verification uses MSVC 14.44.35207 and the installed SDK 10.0.26100.0, including its SDK license and third-party notices. The existing Microsoft Build Tools and MSVC redistribution terms apply to the same linked startup and runtime support and Windows-provided UCRT identified in LICENSE-AUDIT.md. The ZIP includes no action bundles, Node.js, CLI tools, SDK, or standalone runtime installers. The reviewed Rust compiler, locked application dependencies, frontend inventory, WebView2 Loader, and source archives are unchanged. The PNG used for local Linux testing is the byte-identical 256-pixel image extracted from the project's original MIT-licensed ICO, with SHA-256 8ac071fb18a289a034bfa2ccbc2e52f1a081ee26376986d9734e2f5f549de737.",
-    "unchangedReason": "The Windows ZIP ships the same third-party components and accompanying source archives. The PNG is original project artwork."
+    "for": "ff1d3cd11c0c23727c5d837e56e73eb53bf98aeeaf2dfd02dd1c6e5030346c70",
+    "notices": "updated",
+    "finding": "Reviewed the release license and bundled notices for Node.js 26.14.0 and the original source archives for actions/checkout v7.0.1 and actions/setup-node v7.2.0 at the pinned commits. Both actions use MIT, with 24 and 59 locked runtime packages respectively. The upstream notice records cover those packages, including the MIT texts for entries classified as other. The published Windows Server 2022 runner image 20261123.376.1 lists the Visual Studio x64 C++ component 17.14.36510.44, Windows SDK 10.1.26100.9457 with SDK target 10.0.26100.0, and GitHub CLI 2.105.0 (MIT). The build selects that SDK target and logs the actual MSVC and SDK versions. Local verification uses MSVC 14.44.35207 and the installed SDK 10.0.26100.0, including its SDK license and third-party notices. The existing Microsoft Build Tools and MSVC redistribution terms apply to the same linked startup and runtime support and Windows-provided UCRT identified in LICENSE-AUDIT.md. The ZIP includes no action bundles, Node.js, CLI tools, SDK, or standalone runtime installers. The reviewed Rust compiler, locked application dependencies, frontend inventory, WebView2 Loader, and source archives are unchanged. The PNG used for local Linux testing is the byte-identical 256-pixel image extracted from the project's original MIT-licensed ICO, with SHA-256 8ac071fb18a289a034bfa2ccbc2e52f1a081ee26376986d9734e2f5f549de737. Reviewed the original locked artifacts in the Linux x64 release Cargo tree, including 81 additional entries and their MIT and original third-party notices. The reviewed Rust standard library copyright inventory matches the Windows artifact. The ELF needs glibc 2.39 and the listed system shared libraries, and includes startup code from glibc 2.39-0ubuntu8.9 and GCC 13.3.0-6ubuntu2~24.04.1. The updated notices include the startup license and source references. Both archives include the same reviewed frontend and corresponding Eclipse EMF source files."
   },
   "inputs": {
-    "package.json": "b406fefb15b978e822527dda490a461d132857fe973421aadcd1a8454ca51d2a",
+    "package.json": "315b5458478b99535227f2a1fe705447282766c7a7969a2188b15f026acbf141",
     "package-lock.json": "69653ecead385e4d1ef48198dd9b9fbcd9e0cac872f6b7de4c7ea3f852d0311e",
     "src-tauri/Cargo.toml": "0fc9f2ebe545a1ea58475b6906cd96ea109aea9a7bda6615d92c05eeb128f9de",
     "src-tauri/Cargo.lock": "7b2b7fcf0837cf3c5f6b3fed42903ce964ea9a6a1657651adbe16574c02bd866",
     "src-tauri/tauri.conf.json": "e16728a299a394b0e4d436572cf2c6451d38db3fce575997cf62a3993a2c0c84",
     "vite.config.ts": "033218e655a23ed67ccfaa549f632727cac348a885c1a73c714c7f6817517031",
+    "scripts/package-linux.mjs": "2226b2917d0e5064c85ae5277b4b8d14b92eeb72ca8cd15482e20b8d96cfb925",
     ".github/workflows/release-windows.yml": "7870d0a201a690d58588943c5b7ab520d31e8791f83757c5a3685e178e2cf5b6",
-    "THIRD-PARTY-NOTICES.txt": "2ed455f644f2dc698b797e539c32f5996d408ff276a0b9414b4cd7e0aa517b17"
+    "THIRD-PARTY-NOTICES.txt": "52c62c791856410bddf2033ade7a446e5f460230a970e46e1c6bfe16ef2a3777"
   },
   "rust": {
     "version": "1.100.1",
     "commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
     "target": "x86_64-pc-windows-msvc"
+  },
+  "linux": {
+    "target": "x86_64-unknown-linux-gnu",
+    "cargoInventorySha256": "455cee63d5d8d4c12101df171cc8abdeb1fcfbac41ef4f61001ca43358a0d47f",
+    "glibc": "2.39",
+    "sharedLibraries": [
+      "ld-linux-x86-64.so.2",
+      "libc.so.6",
+      "libcairo.so.2",
+      "libdbus-1.so.3",
+      "libgcc_s.so.1",
+      "libgdk-3.so.0",
+      "libgdk_pixbuf-2.0.so.0",
+      "libgio-2.0.so.0",
+      "libglib-2.0.so.0",
+      "libgobject-2.0.so.0",
+      "libgtk-3.so.0",
+      "libjavascriptcoregtk-4.1.so.0",
+      "libm.so.6",
+      "libsoup-3.0.so.0",
+      "libwebkit2gtk-4.1.so.0"
+    ]
   },
   "sourceArchives": [
     {

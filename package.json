@@ -12,6 +12,7 @@
     "version:check": "node scripts/check-versions.mjs",
     "licenses:check": "node scripts/check-licenses.mjs",
     "licenses:inputs": "node scripts/check-licenses.mjs --inputs",
+    "release:linux": "node scripts/package-linux.mjs",
     "release:windows": "powershell -NoProfile -File scripts/package-windows.ps1",
     "tauri": "tauri"
   },

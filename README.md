@@ -16,6 +16,12 @@ QuickOpenMD is a portable, offline Markdown viewer. It opens local `.md` and `.m
 2. Extract the ZIP to a folder of your choice. Install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download) if Windows does not already have it.
 3. Run `QuickOpenMD.exe`. Press `Ctrl+O` to pick a Markdown file or drop a file into the window.
 
+## Quick start on Linux
+
+For releases that include a Linux asset, download `QuickOpenMD-<version>-linux-x64.tar.gz` from [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases). Extract it into a directory of your choice and run `./QuickOpenMD` in a graphical session.
+
+The archive targets x86-64 Linux with glibc 2.39 or later. Install WebKitGTK 4.1 (including JavaScriptCoreGTK), GTK 3 (including GDK and GdkPixbuf), GLib, Cairo, D-Bus, libsoup 3, and the GCC runtime with your distribution's package manager. Use an active desktop D-Bus session. The release archive was tested on Ubuntu 24.04 x64 in Multipass.
+
 ## Using the viewer
 
 - **Files and links.** Drop a file into an occupied window to choose **Replace**, **Open in New Window**, or **Cancel**. Click a relative Markdown link to follow it in the current window or middle-click it to open it in a new window. Press `Alt+←` or use the mouse Back button to go back. Opening a document that is already displayed focuses its window and preserves its reading position.
@@ -75,6 +81,19 @@ sudo apt install build-essential ca-certificates curl file git libwebkit2gtk-4.1
 Install Node.js and Rust in the guest and follow the Linux build instructions above. The verified setup used Node.js 26.14.0 and Rust 1.100.1. After `npm ci`, run `npx playwright install --with-deps chromium` to install Chromium and its system dependencies in one step. Use `multipass transfer` to copy local edits from Windows into the guest checkout before rebuilding.
 
 To run the native smoke test from Windows, install a guest desktop and `xrdp` with `sudo apt install ubuntu-desktop xrdp`, then set the guest user's password with `sudo passwd ubuntu`. Get the guest IP from `multipass info quickopenmd-linux` and connect with Windows Remote Desktop. Select **Xorg** and sign in as `ubuntu`. [Multipass graphical setup](https://canonical.com/multipass/docs/latest/how-to-guides/customise-multipass/set-up-a-graphical-interface/)
+
+## Building a Linux release archive
+
+On Linux x64, install the Linux build dependencies above, `tar`, `gzip`, and `readelf` from GNU binutils. Use the reviewed Rust version in [the license review](licenses/review.json) with the `x86_64-unknown-linux-gnu` toolchain. Build on a system with the documented glibc baseline to avoid introducing newer symbol requirements.
+
+```bash
+npm ci
+npm run release:linux -- v0.1.0
+```
+
+Pass the intended release tag for the checkout. The command prints the path to the archive in the Cargo target directory's `distribution` folder. The archive contains the executable, project license, third-party notices, and required source archives.
+
+To verify the archive, extract it on a Linux system with the documented runtime libraries and run the extracted `./QuickOpenMD` as a regular user. Open the sample document with `Ctrl+O`, confirm that Markdown and Mermaid render, then open **Third-Party Licenses** and check that the viewer displays the notices.
 
 ## Cutting a Windows release
 

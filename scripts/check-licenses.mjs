@@ -10,6 +10,7 @@ const inputPaths = [
   "src-tauri/Cargo.lock",
   "src-tauri/tauri.conf.json",
   "vite.config.ts",
+  "scripts/package-linux.mjs",
   ".github/workflows/release-windows.yml",
   noticePath,
 ];
@@ -20,7 +21,7 @@ try {
   const inputs = Object.fromEntries(inputPaths.map((path) =>
     [path, createHash("sha256").update(contents[path]).digest("hex")]));
   const review = JSON.parse(readFileSync(reviewPath, "utf8"));
-  const { frontendPackages, rust, sourceArchives } = review;
+  const { frontendPackages, rust, linux, sourceArchives } = review;
   const requiredSources = new Map(
     [...contents[noticePath].matchAll(/^  third-party-source\/([\w.-]+)\n  (https:\/\/\S+)$/gm)]
       .map(([, name, url]) => [name, url]),
@@ -35,7 +36,7 @@ try {
     requiredSources.delete(name);
   }
   const assessmentFor = createHash("sha256")
-    .update(JSON.stringify({ inputs, frontendPackages, rust, sourceArchives }))
+    .update(JSON.stringify({ inputs, frontendPackages, rust, linux, sourceArchives }))
     .digest("hex");
   if (process.argv[2] === "--inputs") {
     console.log(JSON.stringify({ inputs, assessmentFor }, null, 2));
