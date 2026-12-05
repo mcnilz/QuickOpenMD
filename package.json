@@ -8,10 +8,11 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "npm run licenses:check && npm run typecheck && vite build",
-    "test": "npm run build && node --test scripts/check-licenses.test.mjs scripts/publish-release.test.mjs && playwright test",
+    "test": "npm run build && node --test scripts/check-licenses.test.mjs scripts/prepare-release.test.mjs scripts/publish-release.test.mjs && playwright test",
     "version:check": "node scripts/check-versions.mjs",
     "licenses:check": "node scripts/check-licenses.mjs",
     "licenses:inputs": "node scripts/check-licenses.mjs --inputs",
+    "release:prepare": "node scripts/prepare-release.mjs",
     "release:linux": "node scripts/package-linux.mjs",
     "release:windows": "powershell -NoProfile -File scripts/package-windows.ps1",
     "tauri": "tauri"

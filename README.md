@@ -99,13 +99,10 @@ To verify the archive, extract it on a Linux system with the documented runtime 
 
 QuickOpenMD follows [Semantic Versioning](https://semver.org/) from its initial `0.1.0` version. During initial development, increment the patch for compatible fixes and the minor for features or breaking changes. Use `1.0.0` to mark the first stable release. After that, increment the major for breaking changes to documented behavior, the minor for compatible features, and the patch for compatible fixes.
 
-For the initial `v0.1.0` release, start at step 3 and use `v0.1.0` in the commands.
-
-1. Run `npm version 0.1.1 --no-git-tag-version`, substituting the version you chose. This updates the npm manifest and lockfile. If the version includes `+build` metadata, restore that suffix in the manifest and both npm lockfile version fields after npm removes it.
-2. Set the same version in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, then run `cargo update --workspace --manifest-path src-tauri/Cargo.toml` to update the Cargo lockfile. Check the lockfile diff for dependency changes.
-3. Update the [license review](licenses/review.json) following [AGENTS.md](AGENTS.md). Use the reviewed Rust toolchain and run `npm run licenses:check`, `npm test`, and `npm run version:check -- v0.1.1` with the intended tag. To build the archives locally, run `npm run release:windows -- v0.1.1` on Windows and `npm run release:linux -- v0.1.1` on Linux. Both commands write to the Cargo target directory's `distribution` folder.
-4. Commit the release changes, then tag that commit with `git tag -a v0.1.1 -m "QuickOpenMD 0.1.1"` and push the tag with `git push origin v0.1.1`.
-5. Check the [Release QuickOpenMD workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release.yml). Both build jobs must pass before the publication job publishes the GitHub Release. The publication job downloads both assets and verifies their checksums. Confirm that the release's **Assets** list includes the Windows x64 ZIP and Linux x64 `tar.gz` for the tag.
+1. Use the reviewed Rust toolchain and run `npm run release:prepare -- v0.1.2`, substituting your intended tag. The command keeps prerelease and build metadata in the npm, Cargo, and Tauri manifests and their matching lockfile entries, refreshes the license review, and runs both release checks. If it reports that a separate review is required, follow [AGENTS.md](AGENTS.md) and rerun the command.
+2. Review the diff and run `npm test`. To build the archives locally, run `npm run release:windows -- v0.1.2` on Windows and `npm run release:linux -- v0.1.2` on Linux. Both commands write to the Cargo target directory's `distribution` folder.
+3. Commit the release changes, then tag that commit with `git tag -a v0.1.2 -m "QuickOpenMD 0.1.2"` and push the tag with `git push origin v0.1.2`.
+4. Check the [Release QuickOpenMD workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release.yml). Both build jobs must pass before the publication job publishes the GitHub Release. The publication job downloads both assets and verifies their checksums. Confirm that the release's **Assets** list includes the Windows x64 ZIP and Linux x64 `tar.gz` for the tag.
 
 Both archives include the executable, project license, third-party notices, and the required source archives.
 
