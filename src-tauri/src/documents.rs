@@ -480,7 +480,7 @@ impl OpenRequests {
 pub(crate) fn subscribe_to_documents(
     window: WebviewWindow,
     channel: Channel<DocumentView>,
-) -> Result<(), String> {
+) -> Result<ViewerCapabilities, String> {
     let mut viewers = viewer_windows(window.app_handle());
     let requests = viewers
         .windows
@@ -490,7 +490,15 @@ pub(crate) fn subscribe_to_documents(
         .send(requests.view())
         .map_err(|error| error.to_string())?;
     requests.subscriber = Some(channel);
-    Ok(())
+    Ok(ViewerCapabilities {
+        can_set_file_associations: cfg!(windows),
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ViewerCapabilities {
+    can_set_file_associations: bool,
 }
 
 #[tauri::command]

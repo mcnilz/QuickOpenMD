@@ -13,6 +13,7 @@ async function serveViewer(
     back?: DocumentView[];
     drops?: { choice: DropChoice; view: DocumentView }[];
   } = {},
+  canSetFileAssociations = true,
 ) {
   const externalRequests: string[] = [];
   const index = readFileSync(new URL("../dist/index.html", import.meta.url), "utf8");
@@ -43,6 +44,7 @@ async function serveViewer(
             if (command === "subscribe_to_documents") {
               publish = (view) => args.channel.onmessage(view);
               publish({ document: null, error: null });
+              return { canSetFileAssociations: ${canSetFileAssociations} };
             } else if (command === "choose_markdown") {
               const selection = selections.shift();
               if (selection) publish(selection);
@@ -436,6 +438,17 @@ test("registers and removes Markdown file associations from the context menu", a
   await expect(page.getByRole("status")).toHaveText("File associations for .md and .markdown were removed.");
 });
 
+test("can open files when file associations are unavailable", async ({ page }) => {
+  const document = { id: 1, name: "Sample.md", text: "# Sample content" };
+  await serveViewer(page, [{ document, error: null }], [], {}, false);
+  await page.goto("/");
+
+  await page.getByRole("main").click({ button: "right" });
+  await expect(page.getByRole("button", { name: /File Associations/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "Open File" }).click();
+  await expect(page.getByRole("heading", { name: "Sample content" })).toBeVisible();
+});
+
 test("keeps the document after cancellation and a read error, and opens an empty file", async ({ page }) => {
   const document = { id: 1, name: "First document.md", text: "# Original content" };
   await serveViewer(page, [
@@ -512,7 +525,8 @@ test("renders local Mermaid diagrams and keeps wide diagrams and broken source r
   const flowchart = diagrams.filter({ hasText: "Check the selected local Markdown file" });
   await expect(flowchart.getByText("Document handoff from Windows File Explorer")).toBeVisible();
   await expect(flowchart.getByText("pass the full file path to the running QuickOpenMD app on Windows")).toBeVisible();
-  await expect(diagrams.nth(1).locator("svg")).toContainText(/Windows File Explorer\s*and\s*file associations/);
+  // SVG text can join adjacent tspans without spaces when the label wraps.
+  await expect(diagrams.nth(1).locator("svg")).toContainText(/Windows\s*File\s*Explorer\s*and\s*file\s*associations/);
   const clippedLabels = await diagrams.locator("svg").evaluateAll((svgs) => svgs.flatMap((svg) => {
     const bounds = svg.getBoundingClientRect();
     return Array.from(svg.querySelectorAll("text, foreignObject")).flatMap((label) => {

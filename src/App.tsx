@@ -87,6 +87,7 @@ export function App() {
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [licenseNotices, setLicenseNotices] = useState<string>();
+  const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
   const [associationFeedback, setAssociationFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const reader = useRef<HTMLElement>(null);
   const contextMenu = useRef<HTMLDivElement>(null);
@@ -110,9 +111,10 @@ export function App() {
       latestDocument.current = next.document;
       setView(next);
     });
-    void invoke("subscribe_to_documents", { channel }).catch(() => {
-      setConnectionError("Could not initialize the document view.");
-    });
+    void invoke<{ canSetFileAssociations: boolean }>("subscribe_to_documents", { channel }).then(
+      ({ canSetFileAssociations }) => setCanSetFileAssociations(canSetFileAssociations),
+      () => setConnectionError("Could not initialize the document view."),
+    );
   }, []);
 
   const chooseFile = useCallback(() => {
@@ -121,7 +123,7 @@ export function App() {
     setConnectionError(null);
     setAssociationFeedback(null);
     void invoke("choose_markdown").catch(() => {
-      setConnectionError("Could not open the Windows file picker.");
+      setConnectionError("Could not open the file picker.");
     });
   }, [hasOpenDialog]);
 
@@ -301,8 +303,12 @@ export function App() {
         <button type="button" onClick={chooseFile} aria-keyshortcuts="Control+O">
           Open File <kbd aria-hidden="true">Ctrl+O</kbd>
         </button>
-        <button type="button" onClick={() => void setFileAssociations("register")}>Register File Associations</button>
-        <button type="button" onClick={() => void setFileAssociations("remove")}>Remove File Associations</button>
+        {canSetFileAssociations && (
+          <>
+            <button type="button" onClick={() => void setFileAssociations("register")}>Register File Associations</button>
+            <button type="button" onClick={() => void setFileAssociations("remove")}>Remove File Associations</button>
+          </>
+        )}
         <button type="button" onClick={showLicenses}>Third-Party Licenses</button>
       </div>
 

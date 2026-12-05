@@ -1,6 +1,6 @@
 # QuickOpenMD
 
-QuickOpenMD is a portable, offline Markdown viewer for Windows. It opens local `.md` and `.markdown` files in a read-only view and renders embedded Mermaid diagrams.
+QuickOpenMD is a portable, offline Markdown viewer. It opens local `.md` and `.markdown` files in a read-only view and renders embedded Mermaid diagrams.
 
 ## Features
 
@@ -26,6 +26,8 @@ Try the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.
 
 ## Build and test
 
+### Windows
+
 Install Node.js 22.12 or later, Rust 1.94 or later, Microsoft C++ Build Tools, a Windows SDK, and WebView2. The browser tests use Microsoft Edge on Windows.
 
 ```powershell
@@ -36,6 +38,43 @@ npm run tauri -- build -- --locked
 ```
 
 The portable executable from a regular build is `src-tauri/target/release/QuickOpenMD.exe`. Run `npm run tauri -- dev` to open the development window.
+
+### Linux
+
+Install Git, Node.js 22.12 or later, Rust 1.94 or later, and the native build dependencies for your distribution, including WebKitGTK 4.1. Install the system libraries Chromium needs for the browser tests. [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) · [Playwright browser dependencies](https://playwright.dev/docs/browsers#install-system-dependencies)
+
+```bash
+git clone https://github.com/mcnilz/QuickOpenMD.git quickopenmd
+cd quickopenmd
+npm ci
+npx playwright install chromium
+npm test
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+npm run tauri -- build -- --locked
+```
+
+For a native smoke test, open a terminal in a graphical session, change to the checkout, and run `./src-tauri/target/release/QuickOpenMD`. Press `Ctrl+O` and select `tests/fixtures/Markdown sample 世界.md`. Confirm that the window title shows the filename, the **Markdown and Mermaid sample** heading is visible, and **Flowchart with nested groups** shows a rendered diagram. Right-click the viewer and check that **Open File** and **Third-Party Licenses** are available. The file-association commands are available on Windows.
+
+#### Local Linux testing with Multipass on Windows
+
+Install Multipass for Windows and create the guest from the Ubuntu 24.04 x64 image used for local verification. [Multipass installation](https://canonical.com/multipass/docs/latest/how-to-guides/install-multipass/)
+
+```powershell
+multipass launch 24.04 --name quickopenmd-linux --cpus 4 --memory 8G --disk 32G
+multipass shell quickopenmd-linux
+```
+
+Install the native build dependencies in the guest.
+
+```bash
+sudo apt update
+sudo apt install build-essential ca-certificates curl file git libwebkit2gtk-4.1-dev \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev fonts-dejavu-core
+```
+
+Install Node.js and Rust in the guest and follow the Linux build instructions above. The verified setup used Node.js 26.14.0 and Rust 1.100.1. After `npm ci`, run `npx playwright install --with-deps chromium` to install Chromium and its system dependencies in one step. Use `multipass transfer` to copy local edits from Windows into the guest checkout before rebuilding.
+
+To run the native smoke test from Windows, install a guest desktop and `xrdp` with `sudo apt install ubuntu-desktop xrdp`, then set the guest user's password with `sudo passwd ubuntu`. Get the guest IP from `multipass info quickopenmd-linux` and connect with Windows Remote Desktop. Select **Xorg** and sign in as `ubuntu`. [Multipass graphical setup](https://canonical.com/multipass/docs/latest/how-to-guides/customise-multipass/set-up-a-graphical-interface/)
 
 ## Cutting a Windows release
 
