@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 async function digest(path) {
@@ -34,32 +34,7 @@ export async function publish({ repository, tag, version, directory, runGh }) {
     return matches[0];
   }
 
-  let release = findRelease();
-  if (!release) {
-    runGh(["release", "create", tag, "--repo", repository, "--verify-tag", "--generate-notes", "--draft",
-      ...(prerelease ? ["--prerelease"] : [])]);
-    release = findRelease();
-    if (!release?.draft) throw new Error(`Could not find the new draft for ${tag}.`);
-  }
-
-  const releasePath = `${releases}/${release.id}`;
   const uploaded = new Set();
-  for (const archive of archives) {
-    const asset = findAsset(release, archive.name);
-    if (asset?.state === "uploaded" && (!release.draft || asset.digest === archive.digest)) continue;
-    if (asset) {
-      if (asset.state !== "starter" && !release.draft) {
-        throw new Error(`The published asset ${archive.name} has an unexpected state.`);
-      }
-      // Remove an incomplete upload or replace a draft archive from an earlier build.
-      runGh(["api", "--method", "DELETE", `${releases}/assets/${asset.id}`]);
-    }
-    runGh(["release", "upload", tag, `${archive.name}#${archive.name}`, "--repo", repository], {
-      cwd: dirname(archive.path),
-    });
-    uploaded.add(archive.name);
-  }
-
   function verifiedAssets(current) {
     return archives.map((archive) => {
       const asset = findAsset(current, archive.name);
@@ -73,10 +48,41 @@ export async function publish({ repository, tag, version, directory, runGh }) {
     });
   }
 
-  release = api(releasePath);
-  const assetsBeforePublication = verifiedAssets(release);
-  if (release.draft) {
-    release = api("--method", "PATCH", releasePath, "-F", "draft=false", "-F", `prerelease=${prerelease}`);
+  let release = findRelease();
+  let assetsBeforePublication;
+  if (!release) {
+    // The CLI uses the draft returned by creation to upload both assets before publishing.
+    // A draft created by the Actions token may be absent from the release list.
+    const cwd = resolve(directory);
+    const files = archives.map((archive) => `${relative(cwd, archive.path)}#${archive.name}`);
+    runGh(["release", "create", tag, ...files, "--repo", repository, "--verify-tag", "--generate-notes",
+      ...(prerelease ? ["--prerelease"] : [])], { cwd });
+    for (const archive of archives) uploaded.add(archive.name);
+    release = api(`${releases}/tags/${encodeURIComponent(tag)}`);
+    assetsBeforePublication = verifiedAssets(release);
+  } else {
+    const releasePath = `${releases}/${release.id}`;
+    for (const archive of archives) {
+      const asset = findAsset(release, archive.name);
+      if (asset?.state === "uploaded" && (!release.draft || asset.digest === archive.digest)) continue;
+      if (asset) {
+        if (asset.state !== "starter" && !release.draft) {
+          throw new Error(`The published asset ${archive.name} has an unexpected state.`);
+        }
+        // Remove an incomplete upload or replace a draft archive from an earlier build.
+        runGh(["api", "--method", "DELETE", `${releases}/assets/${asset.id}`]);
+      }
+      runGh(["release", "upload", tag, `${archive.name}#${archive.name}`, "--repo", repository], {
+        cwd: dirname(archive.path),
+      });
+      uploaded.add(archive.name);
+    }
+
+    release = api(releasePath);
+    assetsBeforePublication = verifiedAssets(release);
+    if (release.draft) {
+      release = api("--method", "PATCH", releasePath, "-F", "draft=false", "-F", `prerelease=${prerelease}`);
+    }
   }
   if (release.draft || release.tag_name !== tag) throw new Error(`GitHub Release ${tag} was not published.`);
 
