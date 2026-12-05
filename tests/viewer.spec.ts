@@ -644,6 +644,45 @@ test("keeps completed diagrams and failed-source fallbacks through a surrounding
   expect(requests).toHaveLength(2);
 });
 
+test("shows a loading indicator for the initial Mermaid render and for layout changes", async ({ page }) => {
+  let finishInitial!: () => void;
+  const initial = new Promise<void>((resolve) => { finishInitial = resolve; });
+  let finishUpdate!: () => void;
+  const update = new Promise<void>((resolve) => { finishUpdate = resolve; });
+  const text = "```mermaid\nflowchart LR\nA[Example]\n```\n\nText after the diagram.";
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await serveViewer(page, [{ document: { id: 1, name: "Example.md", text }, error: null }], [], {}, true,
+    async ({ layout }) => {
+      await (layout ? update : initial);
+      const label = layout ? "Updated diagram" : "Original diagram";
+      return { image: {
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" /></svg>',
+        width: 120, height: 40, diagramType: "flowchart-v2", description: label, labels: label,
+      } };
+    });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const status = page.getByRole("status");
+  await expect(status).toHaveText("Rendering Mermaid diagram…");
+  await expect(page.getByText("Text after the diagram.")).toBeVisible();
+  const animation = () => status.evaluate((element) => getComputedStyle(element, "::before").animationName);
+  expect(await animation()).not.toBe("none");
+
+  finishInitial();
+  const original = page.getByRole("img", { name: "Original diagram" });
+  await expect(original).toBeVisible();
+  await expect(status).toHaveCount(0);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("combobox", { name: "Layout for this Mermaid diagram" }).selectOption("elk");
+  await expect(status).toHaveText("Updating diagram…");
+  await expect(original).toBeVisible();
+  expect(await animation()).toBe("none");
+  finishUpdate();
+  await expect(page.getByRole("img", { name: "Updated diagram" })).toBeVisible();
+  await expect(status).toHaveCount(0);
+});
+
 test("prioritizes the diagram in view and drops an obsolete queued render", async ({ page }) => {
   const block = (name: string) => `\n\n\`\`\`mermaid\nflowchart LR\nA[${name}]\n\`\`\`\n\n`;
   const spacer = "\n\nA paragraph between sections.".repeat(35);

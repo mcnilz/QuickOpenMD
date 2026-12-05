@@ -313,6 +313,48 @@ code { font: .9em var(--mono); }
 .diagram-controls select { min-inline-size: 0; }
 .diagram-controls button[aria-pressed="true"] { background: #eff3ea; color: var(--accent); }
 
+.diagram-render-status {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  margin-block-end: 1.1rem;
+  padding: .5rem .7rem;
+  border: 1px solid var(--border);
+  border-radius: .4rem;
+  background: var(--paper);
+  color: var(--muted);
+  font-size: .82rem;
+  line-height: 1.4;
+}
+
+.diagram-render-status::before {
+  content: "";
+  flex: none;
+  inline-size: .7rem;
+  block-size: .7rem;
+  border: 2px solid var(--border);
+  border-inline-end-color: var(--accent);
+  border-radius: 50%;
+}
+
+.diagram-render-status--updating {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: var(--diagram-toolbar-height);
+  inset-inline-start: .55rem;
+  margin: 0;
+  padding: .2rem .45rem;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .diagram-render-status::before { animation: diagram-spin 1s linear 160ms infinite; }
+}
+
+@keyframes diagram-spin {
+  to { transform: rotate(1turn); }
+}
+
 .diagram-scroll { overflow: auto; padding-block: .8rem; }
 .diagram-scroll > img { display: block; margin-inline: auto; }
 .diagram-scroll[data-fit-width] > img { max-inline-size: 100%; height: auto; }

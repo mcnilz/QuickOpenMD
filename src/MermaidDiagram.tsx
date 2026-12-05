@@ -33,6 +33,19 @@ const explanations: Record<DiagramFailure, string> = {
   interrupted: "Rendering the Mermaid diagram was interrupted.",
 };
 
+function DiagramRenderStatus({ updating = false }: { updating?: boolean }) {
+  return (
+    <div
+      className={`diagram-render-status${updating ? " diagram-render-status--updating" : ""}`}
+      role="status"
+      data-diagram-loading={updating ? undefined : "true"}
+      data-markdown-copy-ignore
+    >
+      {updating ? "Updating diagram…" : "Rendering Mermaid diagram…"}
+    </div>
+  );
+}
+
 export function MermaidDiagram({ source, reader, cache }: {
   source: string;
   reader: RefObject<HTMLElement | null>;
@@ -128,7 +141,7 @@ export function MermaidDiagram({ source, reader, cache }: {
 
   if (!image) {
     return <div ref={frame} data-markdown-diagram={error ? undefined : id} data-markdown-source={source}>
-      {sourceNotice ?? <p role="status" data-diagram-loading="true" data-markdown-copy-ignore>Rendering Mermaid diagram…</p>}
+      {sourceNotice ?? <DiagramRenderStatus />}
     </div>;
   }
 
@@ -183,6 +196,7 @@ export function MermaidDiagram({ source, reader, cache }: {
         </div>
       </div>
       <div className="diagram-panel" ref={panel}>
+        {!result && <DiagramRenderStatus updating />}
         {sourceNotice ?? <div
           className="diagram-scroll"
           data-fit-width={autoFit ? "" : undefined}
