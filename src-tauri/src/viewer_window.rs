@@ -28,7 +28,12 @@ pub(crate) fn build_viewer(app: &AppHandle, label: &str) -> tauri::Result<Webvie
     #[cfg(windows)]
     {
         let window = builder.visible(false).build()?;
-        if let Err(error) = protect_webview2_requests(&window, app_url) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+        if let Err(error) = protect_webview2_requests(
+            &window,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+            move |url| allows_navigation(&app_url, url),
+        ) {
             let _ = window.destroy();
             return Err(error);
         }
@@ -48,14 +53,16 @@ fn allows_navigation(app: &Url, destination: &Url) -> bool {
 }
 
 #[cfg(windows)]
-fn protect_webview2_requests(window: &WebviewWindow, app_url: Url) -> tauri::Result<()> {
+pub(crate) fn protect_webview2_requests(
+    window: &WebviewWindow,
+    context: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    allows_request: impl Fn(&Url) -> bool + Send + 'static,
+) -> tauri::Result<()> {
     use std::{io, sync::mpsc};
-    use webview2_com::{
-        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-        WebResourceRequestedEventHandler, take_pwstr,
-    };
+    use webview2_com::{WebResourceRequestedEventHandler, take_pwstr};
     use windows_core::{PWSTR, w};
 
+    // The filter is moved to the webview thread and used only on that thread.
     let (installed, result) = mpsc::channel();
     window.with_webview(move |platform| {
         // NavigationStarting can cancel the page change after WebView2 starts a GET.
@@ -75,8 +82,8 @@ fn protect_webview2_requests(window: &WebviewWindow, app_url: Url) -> tauri::Res
                         if let Some(args) = args {
                             let mut uri = PWSTR::null();
                             args.Request()?.Uri(&mut uri)?;
-                            let allowed = Url::parse(&take_pwstr(uri))
-                                .is_ok_and(|url| allows_navigation(&app_url, &url));
+                            let allowed =
+                                Url::parse(&take_pwstr(uri)).is_ok_and(|url| allows_request(&url));
                             if !allowed {
                                 args.SetResponse(&blocked)?;
                             }
@@ -86,10 +93,7 @@ fn protect_webview2_requests(window: &WebviewWindow, app_url: Url) -> tauri::Res
                     &mut 0,
                 )?;
                 for pattern in [w!("http://*"), w!("https://*")] {
-                    webview.AddWebResourceRequestedFilter(
-                        pattern,
-                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-                    )?;
+                    webview.AddWebResourceRequestedFilter(pattern, context)?;
                 }
                 Ok(())
             })()

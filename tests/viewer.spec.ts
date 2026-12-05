@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import type { DocumentView, DropChoice } from "../src/App";
+import type { DiagramRequest, DiagramResult } from "../src/mermaidRenderTypes";
+import { serveMermaidRenderer } from "./serve-mermaid-renderer";
 
 async function serveViewer(
   page: Page,
@@ -14,8 +16,24 @@ async function serveViewer(
     drops?: { choice: DropChoice; view: DocumentView }[];
   } = {},
   canSetFileAssociations = true,
+  renderOverride?: (request: DiagramRequest) => Promise<DiagramResult>,
 ) {
   const externalRequests: string[] = [];
+  const jobs = new Map<number, Page>();
+  await page.exposeFunction("testRenderMermaid", async (job: number, request: DiagramRequest) => {
+    if (renderOverride) return renderOverride(request);
+    const renderer = await page.context().newPage();
+    jobs.set(job, renderer);
+    try {
+      return await serveMermaidRenderer(renderer, request, externalRequests);
+    } finally {
+      jobs.delete(job);
+      if (!renderer.isClosed()) await renderer.close();
+    }
+  });
+  await page.exposeFunction("testCancelMermaid", async (job: number) => {
+    await jobs.get(job)?.close();
+  });
   const index = readFileSync(new URL("../dist/index.html", import.meta.url), "utf8");
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
@@ -70,6 +88,10 @@ async function serveViewer(
               if (args.action !== associationActions.shift()) throw new Error("Unexpected registration action");
             } else if (command === "plugin:window|set_title") {
               document.title = args.value;
+            } else if (command === "render_mermaid") {
+              return window.testRenderMermaid(args.job, args.request);
+            } else if (command === "cancel_mermaid") {
+              return window.testCancelMermaid(args.job);
             } else {
               throw new Error("Unexpected Tauri command " + command);
             }
@@ -84,6 +106,33 @@ async function serveViewer(
     return route.fulfill({ path: fileURLToPath(new URL(`../dist${url.pathname}`, import.meta.url)) });
   });
   return externalRequests;
+}
+
+async function imageSource(image: Locator) {
+  const url = await image.getAttribute("src");
+  return decodeURIComponent(url!.slice(url!.indexOf(",") + 1));
+}
+
+async function svgAttributes(image: Locator, selector: string, attribute: string) {
+  return image.evaluate((img, { selector, attribute }) => {
+    const url = (img as HTMLImageElement).src;
+    const svg = new DOMParser().parseFromString(decodeURIComponent(url.slice(url.indexOf(",") + 1)), "image/svg+xml");
+    return [...svg.querySelectorAll(selector)].map((node) => node.getAttribute(attribute));
+  }, { selector, attribute });
+}
+
+async function inspectImage<T>(image: Locator, inspect: (svg: Locator) => Promise<T>) {
+  const page = await image.page().context().newPage();
+  try {
+    // Load only trusted geometry fixtures here. The viewer itself displays a passive image.
+    await page.evaluate((source) => {
+      const svg = new DOMParser().parseFromString(source, "image/svg+xml");
+      document.body.append(document.importNode(svg.documentElement, true));
+    }, await imageSource(image));
+    return await inspect(page.locator("svg"));
+  } finally {
+    await page.close();
+  }
 }
 
 async function selectContextMenuAction(page: Page, name = "Open File") {
@@ -521,22 +570,27 @@ test("renders local Mermaid diagrams and keeps wide diagrams and broken source r
   await expect(page.getByText("Text after the diagrams stays visible.")).toBeVisible();
 
   const diagrams = page.getByRole("region", { name: "Mermaid diagram" });
-  await expect(diagrams.locator("svg")).toHaveCount(2);
-  const flowchart = diagrams.filter({ hasText: "Check the selected local Markdown file" });
-  await expect(flowchart.getByText("Document handoff from Windows File Explorer")).toBeVisible();
-  await expect(flowchart.getByText("pass the full file path to the running QuickOpenMD app on Windows")).toBeVisible();
-  // SVG text can join adjacent tspans without spaces when the label wraps.
-  await expect(diagrams.nth(1).locator("svg")).toContainText(/Windows\s*File\s*Explorer\s*and\s*file\s*associations/);
-  const clippedLabels = await diagrams.locator("svg").evaluateAll((svgs) => svgs.flatMap((svg) => {
-    const bounds = svg.getBoundingClientRect();
-    return Array.from(svg.querySelectorAll("text, foreignObject")).flatMap((label) => {
-      const rect = label.getBoundingClientRect();
-      const clipped = rect.left < bounds.left - 1 || rect.top < bounds.top - 1 ||
-        rect.right > bounds.right + 1 || rect.bottom > bounds.bottom + 1;
-      return clipped ? [label.textContent] : [];
-    });
-  }));
-  expect(clippedLabels).toEqual([]);
+  await expect(diagrams.getByRole("img")).toHaveCount(2);
+  await expect(diagrams.locator("svg, a")).toHaveCount(0);
+  const flowchart = diagrams.filter({ has: page.getByRole("img", { name: /Check the selected local Markdown file/ }) });
+  await expect(flowchart.getByRole("img")).toHaveAccessibleName(/Document handoff from Windows File Explorer/);
+  await expect(flowchart.getByRole("img")).toHaveAccessibleName(/pass the full file path to the running QuickOpenMD app on Windows/);
+  await page.getByRole("button", { name: "Labels", exact: true }).first().click();
+  await expect(flowchart.getByText(/Check the selected local Markdown file/)).toBeVisible();
+  await page.getByRole("button", { name: "Labels", exact: true }).first().click();
+  await expect(diagrams.nth(1).getByRole("img")).toHaveAccessibleName(/Windows\s*File\s*Explorer\s*and\s*file\s*associations/);
+  for (const image of await diagrams.getByRole("img").all()) {
+    const clippedLabels = await inspectImage(image, (svg) => svg.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      return [...element.querySelectorAll("text, foreignObject")].flatMap((label) => {
+        const rect = label.getBoundingClientRect();
+        const clipped = rect.left < bounds.left - 1 || rect.top < bounds.top - 1 ||
+          rect.right > bounds.right + 1 || rect.bottom > bounds.bottom + 1;
+        return clipped ? [label.textContent] : [];
+      });
+    }));
+    expect(clippedLabels).toEqual([]);
+  }
 
   await page.getByRole("slider").first().press("ArrowRight");
   await flowchart.focus();
@@ -545,8 +599,8 @@ test("renders local Mermaid diagrams and keeps wide diagrams and broken source r
   const rightEdge = await flowchart.evaluate((element) => {
     element.scrollLeft = element.scrollWidth;
     const viewport = element.getBoundingClientRect();
-    const svg = element.querySelector("svg")!.getBoundingClientRect();
-    return { scrolled: element.scrollLeft, reachable: svg.right <= viewport.right + 1 };
+    const image = element.querySelector("img")!.getBoundingClientRect();
+    return { scrolled: element.scrollLeft, reachable: image.right <= viewport.right + 1 };
   });
   expect(rightEdge.scrolled).toBeGreaterThan(0);
   expect(rightEdge.reachable).toBe(true);
@@ -554,10 +608,71 @@ test("renders local Mermaid diagrams and keeps wide diagrams and broken source r
   await expect(page.getByText("flowchart LR A --> [")).toBeVisible();
 
   await selectContextMenuAction(page);
-  await expect(diagrams.locator("svg")).toHaveCount(3);
-  await expect(page.getByText("Repaired block")).toBeVisible();
+  await expect(diagrams.getByRole("img")).toHaveCount(3);
+  await expect(page.getByRole("img", { name: /Repaired block/ })).toBeVisible();
   await expect(page.getByText("Could not render the Mermaid diagram.")).toHaveCount(0);
   expect(externalRequests).toEqual([]);
+});
+
+test("keeps completed diagrams and failed-source fallbacks through a surrounding text edit", async ({ page }) => {
+  const text = "```mermaid\nflowchart LR\nA[Over budget]\n```\n\n```mermaid\nflowchart LR\nB[Still readable]\n```";
+  const document = { id: 1, name: "Render budgets.md", text };
+  const requests: string[] = [];
+  await serveViewer(page, [{ document, error: null }], [], {}, true, async ({ source }) => {
+    requests.push(source);
+    if (source.includes("Over budget")) return { error: "timeout" };
+    return { image: {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text x="3" y="20">Still readable</text></svg>',
+      width: 120, height: 40, diagramType: "flowchart-v2", description: "Still readable",
+    } };
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const image = page.getByRole("img", { name: "Still readable" });
+  const fallback = page.getByText("The Mermaid diagram took too long to render.");
+  await expect(image).toBeVisible();
+  await expect(fallback).toBeVisible();
+  await expect(page.getByText("flowchart LR A[Over budget]")).toBeVisible();
+  const completed = await image.getAttribute("src");
+
+  await page.evaluate((document) => window.dispatchEvent(new CustomEvent("test-refresh", {
+    detail: { document: { ...document, text: `# Surrounding text changed\n\n${document.text}` }, error: null },
+  })), document);
+  await expect(page.getByRole("heading", { name: "Surrounding text changed" })).toBeVisible();
+  await expect(image).toHaveAttribute("src", completed!);
+  await expect(fallback).toBeVisible();
+  expect(requests).toHaveLength(2);
+});
+
+test("prioritizes the diagram in view and drops an obsolete queued render", async ({ page }) => {
+  const block = (name: string) => `\n\n\`\`\`mermaid\nflowchart LR\nA[${name}]\n\`\`\`\n\n`;
+  const spacer = "\n\nA paragraph between sections.".repeat(35);
+  const text = "# Reader" + block("First diagram") + spacer + block("Obsolete diagram") + spacer +
+    "\n\n## Visible section" + block("Visible diagram");
+  const document = { id: 1, name: "Render order.md", text };
+  const requests: string[] = [];
+  let releaseFirst!: () => void;
+  const firstRender = new Promise<void>((release) => { releaseFirst = release; });
+  await serveViewer(page, [{ document, error: null }], [], {}, true, async ({ source }) => {
+    const label = source.match(/\[(.+)\]/)![1];
+    requests.push(label);
+    if (label === "First diagram") await firstRender;
+    return { image: {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" /></svg>',
+      width: 120, height: 40, diagramType: "flowchart-v2", description: label,
+    } };
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await expect.poll(() => requests).toEqual(["First diagram"]);
+  await page.evaluate((document) => window.dispatchEvent(new CustomEvent("test-refresh", {
+    detail: { document: { ...document, text: document.text.replace("Obsolete diagram", "Replacement diagram") }, error: null },
+  })), document);
+  await page.getByRole("heading", { name: "Visible section" }).scrollIntoViewIfNeeded();
+  releaseFirst();
+  await expect(page.getByRole("img", { name: "Visible diagram" })).toBeVisible();
+  await expect(page.getByRole("img", { name: "Replacement diagram" })).toBeAttached();
+  expect(requests).toEqual(["First diagram", "Visible diagram", "Replacement diagram"]);
 });
 
 const scaledDisplayTest = test.extend({
@@ -590,17 +705,19 @@ scaledDisplayTest("keeps Mermaid node and edge labels inside their bounds at 175
   await selectContextMenuAction(page);
 
   expect(await page.evaluate(() => window.devicePixelRatio)).toBeCloseTo(1.75);
-  const labels = page.locator(".diagram-scroll foreignObject").filter({ has: page.locator(".nodeLabel, .edgeLabel") });
-  await expect(labels).toHaveCount(4);
-  const clipped = await labels.evaluateAll((elements) => elements.filter((label) => {
-    const bounds = label.getBoundingClientRect();
-    const range = document.createRange();
-    range.selectNodeContents(label.querySelector(".nodeLabel, .edgeLabel")!);
-    return Array.from(range.getClientRects()).some((line) =>
-      line.left < bounds.left - 1 || line.right > bounds.right + 1 ||
-      line.top < bounds.top - 1 || line.bottom > bounds.bottom + 1);
-  }).map((label) => label.textContent));
-  expect(clipped).toEqual([]);
+  await inspectImage(page.getByRole("region", { name: "Mermaid diagram" }).getByRole("img"), async (svg) => {
+    const labels = svg.locator("foreignObject:has(.nodeLabel, .edgeLabel)");
+    await expect(labels).toHaveCount(4);
+    const clipped = await labels.evaluateAll((elements) => elements.filter((label) => {
+      const bounds = label.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(label.querySelector(".nodeLabel, .edgeLabel")!);
+      return Array.from(range.getClientRects()).some((line) =>
+        line.left < bounds.left - 1 || line.right > bounds.right + 1 ||
+        line.top < bounds.top - 1 || line.bottom > bounds.bottom + 1);
+    }).map((label) => label.textContent));
+    expect(clipped).toEqual([]);
+  });
 });
 
 test("switches a single Mermaid diagram's layout and returns to the document layout", async ({ page }) => {
@@ -614,13 +731,11 @@ test("switches a single Mermaid diagram's layout and returns to the document lay
   const [first, second] = [0, 1].map((index) => page.getByRole("region", { name: "Mermaid diagram" }).nth(index));
   const layouts = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
   const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" }).first();
-  const nodePositions = (diagram: typeof first) => diagram.locator("svg g.node").evaluateAll((nodes) =>
-    nodes.map((node) => node.getAttribute("transform")),
-  );
+  const nodePositions = (diagram: Locator) => svgAttributes(diagram.getByRole("img"), "g.node", "transform");
   await expect(page.getByRole("region", { name: "Mermaid diagram" })).toHaveCount(3);
   await expect(layouts).toHaveCount(2);
   const initialPositions = await nodePositions(first);
-  const secondSvg = await second.locator("svg").getAttribute("id");
+  const secondSvg = await second.getByRole("img").getAttribute("src");
   await zoom.press("ArrowRight");
   const zoomLevel = await zoom.inputValue();
 
@@ -629,7 +744,7 @@ test("switches a single Mermaid diagram's layout and returns to the document lay
   await expect.poll(() => nodePositions(first)).not.toEqual(initialPositions);
   await expect(layouts.first()).toBeFocused();
   await expect(zoom).toHaveValue(zoomLevel);
-  await expect(second.locator("svg")).toHaveAttribute("id", secondSvg!);
+  await expect(second.getByRole("img")).toHaveAttribute("src", secondSvg!);
 
   const dagrePositions = await nodePositions(first);
   await layouts.first().selectOption("layered");
@@ -651,14 +766,12 @@ test("switches Mermaid edge routing without changing the copied source", async (
   await selectContextMenuAction(page);
 
   const diagram = page.getByRole("region", { name: "Mermaid diagram" });
-  const svg = diagram.locator("svg");
+  const image = diagram.getByRole("img");
   const layout = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
   const routing = page.getByRole("combobox", { name: "Edge routing for this Mermaid diagram" });
   const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" });
-  const edgePaths = () => diagram.locator("svg path.flowchart-link").evaluateAll((edges) =>
-    edges.map((edge) => edge.getAttribute("d")),
-  );
-  await expect(svg).toBeVisible();
+  const edgePaths = () => svgAttributes(image, "path.flowchart-link", "d");
+  await expect(image).toBeVisible();
   await expect(routing.locator("option")).toHaveText(["Document routing", "Rounded", "Curved", "Stepped", "Straight"]);
   const roundedPaths = await edgePaths();
   expect(roundedPaths).toHaveLength(6);
@@ -674,9 +787,9 @@ test("switches Mermaid edge routing without changing the copied source", async (
 
   await routing.selectOption("");
   await expect.poll(edgePaths).toEqual(roundedPaths);
-  const layeredSvg = await svg.getAttribute("id");
+  const layeredSvg = await image.getAttribute("src");
   await layout.selectOption("dagre");
-  await expect(svg).not.toHaveAttribute("id", layeredSvg!);
+  await expect(image).not.toHaveAttribute("src", layeredSvg!);
   const dagrePaths = await edgePaths();
   await routing.selectOption("linear");
   await expect.poll(edgePaths).not.toEqual(dagrePaths);
@@ -712,34 +825,36 @@ test("switches a long flowchart to Compact ELK and restores its document layout"
   await selectContextMenuAction(page);
 
   const diagrams = page.getByRole("region", { name: "Mermaid diagram" });
-  const first = diagrams.first().locator("svg");
-  const second = diagrams.nth(1).locator("svg");
+  const first = diagrams.first().getByRole("img");
+  const second = diagrams.nth(1).getByRole("img");
   const layout = page.getByRole("combobox", { name: "Layout for this Mermaid diagram" });
   const zoom = page.getByRole("slider", { name: "Zoom for this Mermaid diagram" }).first();
   await expect(diagrams).toHaveCount(3);
   await expect(layout).toHaveCount(3);
   await expect(layout.nth(1).getByRole("option", { name: "Compact ELK" })).toBeAttached();
   await expect(layout.last().getByRole("option", { name: "Compact ELK" })).toHaveCount(0);
-  const originalViewBox = (await first.getAttribute("viewBox"))!;
-  const secondRender = (await second.getAttribute("id"))!;
-  const secondViewBox = (await second.getAttribute("viewBox"))!;
+  const viewBox = async (image: Locator) => (await svgAttributes(image, "svg", "viewBox"))[0]!;
+  const originalViewBox = await viewBox(first);
+  const secondRender = (await second.getAttribute("src"))!;
+  const secondViewBox = await viewBox(second);
   await zoom.press("ArrowRight");
   const zoomLevel = await zoom.inputValue();
 
   await layout.first().selectOption({ label: "Compact ELK" });
-  await expect(first).not.toHaveAttribute("viewBox", originalViewBox);
-  await expect(first.locator("foreignObject")).toHaveCount(0);
+  await expect.poll(() => viewBox(first)).not.toBe(originalViewBox);
   const area = (viewBox: string) => {
     const [, , width, height] = viewBox.split(/\s+/).map(Number);
     return width * height;
   };
-  const compactViewBox = (await first.getAttribute("viewBox"))!;
+  const compactViewBox = await viewBox(first);
   expect(area(compactViewBox)).toBeLessThan(area(originalViewBox));
   await expect(zoom).toHaveValue(zoomLevel);
-  await expect(second).toHaveAttribute("id", secondRender);
-  await expect(first.locator("path.flowchart-link")).toHaveCount(5);
-  expect(await first.locator(".edgeLabel text").allTextContents()).toContain("Yes");
-  for (const { firstWords, label, fill, stroke, color } of [
+  await expect(second).toHaveAttribute("src", secondRender);
+  await inspectImage(first, async (svg) => {
+    await expect(svg.locator("foreignObject")).toHaveCount(0);
+    await expect(svg.locator("path.flowchart-link")).toHaveCount(5);
+    expect(await svg.locator(".edgeLabel text").allTextContents()).toContain("Yes");
+    for (const { firstWords, label, fill, stroke, color } of [
     {
       firstWords: "Can the current proposal",
       label: "Can the current proposal address the feedback without additional work on <scope>?",
@@ -754,31 +869,32 @@ test("switches a long flowchart to Compact ELK and restores its document layout"
       stroke: "rgb(40, 116, 88)",
       color: "rgb(22, 62, 48)",
     },
-  ]) {
-    const node = first.locator("g.node").filter({ hasText: firstWords });
-    const box = node.locator("rect[rx]");
-    const lines = await node.locator("text > tspan").allTextContents();
-    expect(lines.map((line) => line.trim()).join(" ")).toBe(label);
-    await expect(box).toHaveCSS("fill", fill);
-    await expect(box).toHaveCSS("stroke", stroke);
-    await expect(node.locator("text")).toHaveCSS("fill", color);
-    await expect(box).toHaveCSS("stroke-dasharray", "1px, 3px");
-  }
+    ]) {
+      const node = svg.locator("g.node").filter({ hasText: firstWords });
+      const box = node.locator("rect[rx]");
+      const lines = await node.locator("text > tspan").allTextContents();
+      expect(lines.map((line) => line.trim()).join(" ")).toBe(label);
+      await expect(box).toHaveCSS("fill", fill);
+      await expect(box).toHaveCSS("stroke", stroke);
+      await expect(node.locator("text")).toHaveCSS("fill", color);
+      await expect(box).toHaveCSS("stroke-dasharray", "1px, 3px");
+    }
+  });
 
   await copyMermaidPassage(page);
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(text);
 
   await layout.first().selectOption({ label: "Document layout" });
-  await expect(first).toHaveAttribute("viewBox", originalViewBox);
-  await expect(first.locator("foreignObject").first()).toBeVisible();
+  await expect.poll(() => viewBox(first)).toBe(originalViewBox);
+  expect(await imageSource(first)).toContain("<foreignObject");
   await expect(zoom).toHaveValue(zoomLevel);
 
   await layout.nth(1).selectOption({ label: "Compact ELK" });
-  await expect(second).not.toHaveAttribute("id", secondRender);
-  await expect(second.locator("foreignObject")).toHaveCount(0);
-  await expect(second).toHaveAttribute("viewBox", compactViewBox);
+  await expect(second).not.toHaveAttribute("src", secondRender);
+  expect(await imageSource(second)).not.toContain("<foreignObject");
+  expect(await viewBox(second)).toBe(compactViewBox);
   await layout.nth(1).selectOption({ label: "Document layout" });
-  await expect(second).toHaveAttribute("viewBox", secondViewBox);
+  await expect.poll(() => viewBox(second)).toBe(secondViewBox);
 });
 
 test("fits Mermaid diagrams when the window resizes and keeps a manually chosen zoom", async ({ page }) => {
@@ -790,7 +906,7 @@ test("fits Mermaid diagrams when the window resizes and keeps a manually chosen 
   await selectContextMenuAction(page);
 
   const diagram = page.getByRole("region", { name: "Mermaid diagram" });
-  const svg = diagram.locator("svg");
+  const svg = diagram.getByRole("img");
   await expect(svg).toBeVisible();
   const diagramWidth = () => svg.evaluate((element) => element.getBoundingClientRect().width);
   const viewportWidth = () => diagram.evaluate((element) => element.clientWidth);
@@ -841,9 +957,9 @@ for (const nested of [false, true]) {
     await selectContextMenuAction(page);
 
     const diagram = page.getByRole("region", { name: "Mermaid diagram" }).filter({
-      hasText: "Check the selected local Markdown file",
+      has: page.getByRole("img", { name: /Check the selected local Markdown file/ }),
     });
-    const svg = diagram.locator("svg");
+    const svg = diagram.getByRole("img");
     await expect(svg).toBeVisible();
     const layout = () => diagram.evaluate((element) => {
       const reader = element.closest("main")!;
@@ -888,7 +1004,7 @@ test("uses the available window width while keeping the Mermaid zoom slider unde
 
   const reader = page.getByRole("main");
   const diagram = page.getByRole("region", { name: "Mermaid diagram" });
-  const svgWidth = await diagram.locator("svg").evaluate((element) => element.getBoundingClientRect().width);
+  const svgWidth = await diagram.getByRole("img").evaluate((element) => element.getBoundingClientRect().width);
   await page.setViewportSize({ width: Math.ceil(svgWidth * 1.4), height: 720 });
   const visibleWidth = () => diagram.evaluate((element) => element.clientWidth);
   const initialWidth = await visibleWidth();
@@ -921,7 +1037,7 @@ test("uses the available window width while keeping the Mermaid zoom slider unde
   expect(end.x).toBeCloseTo(track.x, 0);
   expect(end.y).toBeCloseTo(track.y, 0);
   const outerEdges = await diagram.evaluate((element) => {
-    const svg = element.querySelector("svg")!;
+    const svg = element.querySelector("img")!;
     const bounds = element.getBoundingClientRect();
     element.scrollLeft = 0;
     const left = svg.getBoundingClientRect().left >= bounds.left - 1;
@@ -951,7 +1067,7 @@ test("refreshes text and diagrams in place and resets the position on a new open
   ]);
   await page.goto("/");
   await selectContextMenuAction(page);
-  await expect(page.getByText("Before", { exact: true })).toBeVisible();
+  await expect(page.getByRole("img", { name: /Before/ })).toBeVisible();
 
   const reader = page.getByRole("main");
   await reader.evaluate((element) => { element.scrollTop = 850; });
@@ -976,7 +1092,7 @@ test("refreshes text and diagrams in place and resets the position on a new open
   }, updated);
   await expect(page.getByRole("heading", { name: "Saved text" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await expect(page.getByText("After", { exact: true })).toBeVisible();
+  await expect(page.getByRole("img", { name: /After/ })).toBeVisible();
   expect(await position()).toBe(850);
 
   await page.keyboard.press("Control+o");

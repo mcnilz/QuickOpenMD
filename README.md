@@ -20,13 +20,13 @@ QuickOpenMD is a portable, offline Markdown viewer. It opens local `.md` and `.m
 
 For releases that include a Linux asset, download `QuickOpenMD-<version>-linux-x64.tar.gz` from [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases). Extract it into a directory of your choice and run `./QuickOpenMD` in a graphical session.
 
-The archive targets x86-64 Linux with glibc 2.39 or later. Install WebKitGTK 4.1 (including JavaScriptCoreGTK), GTK 3 (including GDK and GdkPixbuf), GLib, Cairo, D-Bus, libsoup 3, and the GCC runtime with your distribution's package manager. Use an active desktop D-Bus session. The release archive was tested on Ubuntu 24.04 x64 in Multipass.
+The archive targets x86-64 Linux with glibc 2.39 or later. Install WebKitGTK 4.1 (including JavaScriptCoreGTK), GTK 3 (including GDK and GdkPixbuf), GLib, Cairo, D-Bus, libsoup 3, and the GCC runtime with your distribution's package manager. Use an active desktop D-Bus session. Mermaid rendering also requires a systemd user manager with cgroup v2 memory control. When that control is unavailable, the viewer displays the Mermaid source. The release archive was tested on Ubuntu 24.04 x64 in Multipass.
 
 ## Using the viewer
 
 - **Files and links.** Drop a file into an occupied window to choose **Replace**, **Open in New Window**, or **Cancel**. Click a relative Markdown link to follow it in the current window or middle-click it to open it in a new window. Press `Alt+←` or use the mouse Back button to go back. Opening a document that is already displayed focuses its window and preserves its reading position.
 - **File size.** QuickOpenMD opens Markdown files up to 10 MiB. If an open file grows past that limit, the viewer shows the last readable version with an out-of-date notice until the file fits again.
-- **Mermaid diagrams.** Hover over a diagram or focus its controls with the keyboard to zoom. **Fit to Width** restores automatic fitting. Supported diagrams offer ELK, Dagre, or Layered layouts, and flowcharts also offer **Compact ELK**. The layout and routing menus apply to the current view. Copying a diagram as Markdown preserves its original Mermaid code.
+- **Mermaid diagrams.** Diagrams render automatically as images, with visible blocks given priority. Links inside diagrams are inactive. Hover over a diagram or focus its controls with the keyboard to zoom. **Fit to Width** restores automatic fitting. Supported diagrams offer ELK, Dagre, or Layered layouts, and flowcharts also offer **Compact ELK**. **Labels** reveals selectable text and screen readers can read the image description. Copying a complete diagram as Markdown preserves its original Mermaid code. If a render fails, its source remains available alongside an explanation.
 - **File Explorer.** Choose **Register File Associations** from the right-click menu. QuickOpenMD appears under **Open with** and **Settings → Apps → Default apps** for both Markdown extensions. **Remove File Associations** removes its registration. Both commands apply to the current Windows account and work without administrator rights. Before moving the executable, close the viewer. Run it from its new location and register it again.
 
 Try the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.md) to see GitHub Flavored Markdown, a flowchart with nested groups, a sequence diagram, and an invalid Mermaid block.
@@ -45,6 +45,8 @@ npm run tauri -- build -- --locked
 ```
 
 The portable executable from a regular build is `src-tauri/target/release/QuickOpenMD.exe`. Run `npm run tauri -- dev` to open the development window.
+
+See [Mermaid renderer verification](docs/mermaid-renderer.md) for the native renderer tests and resource limits.
 
 ### Linux
 

@@ -1,6 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { registerCompactElkLayout, renderCompactElk } from "./compactElkLayout";
+import { queueDiagram } from "./diagramQueue";
+import type { DiagramCache } from "./diagramQueue";
+import { layoutDiagramTypes } from "./mermaidRenderTypes";
+import type { DiagramFailure, DiagramImage, DiagramRequest, DiagramResult, Layout } from "./mermaidRenderTypes";
 
 const ZOOM_STEP = 10;
 const layoutOptions = [
@@ -8,9 +11,6 @@ const layoutOptions = [
   { value: "dagre", label: "Dagre" },
   { value: "layered", label: "Layered (Beta)" },
 ] as const;
-const layoutDiagramTypes = new Set([
-  "flowchart-v2", "classDiagram", "stateDiagram", "er", "requirement", "mindmap", "usecase", "agentflow",
-]);
 const layeredRoutingOptions = [
   { value: "rounded", label: "Rounded" },
   { value: "curved", label: "Curved" },
@@ -24,125 +24,69 @@ const dagreCurveOptions = [
   { value: "stepBefore", label: "Step before" },
   { value: "stepAfter", label: "Step after" },
 ] as const;
-type Layout = typeof layoutOptions[number]["value"] | "compact-elk";
-let mermaidModule: Promise<typeof import("mermaid").default> | undefined;
+const explanations: Record<DiagramFailure, string> = {
+  invalid: "Could not render the Mermaid diagram.",
+  size: "The Mermaid diagram exceeds the size limit.",
+  timeout: "The Mermaid diagram took too long to render.",
+  memory: "The Mermaid diagram exceeded the renderer’s memory limit.",
+  unavailable: "The Mermaid renderer stopped or could not start.",
+  interrupted: "Rendering the Mermaid diagram was interrupted.",
+};
 
-function loadMermaid() {
-  mermaidModule ??= import("mermaid").then(({ default: mermaid }) => {
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: "strict",
-      suppressErrorRendering: true,
-      secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "maxEdges", "suppressErrorRendering",
-        "themeCSS", "dompurifyConfig"],
-      theme: "neutral",
-      fontFamily: '"Segoe UI", system-ui, sans-serif',
-      flowchart: { useMaxWidth: false, wrappingWidth: 250, nodeSpacing: 42, rankSpacing: 58 },
-      sequence: { useMaxWidth: false, wrap: true, width: 185, messageMargin: 48 },
-    });
-    registerCompactElkLayout(mermaid);
-    return mermaid;
-  });
-  return mermaidModule;
-}
-
-export function MermaidDiagram({ source, reader }: { source: string; reader: RefObject<HTMLElement | null> }) {
+export function MermaidDiagram({ source, reader, cache }: {
+  source: string;
+  reader: RefObject<HTMLElement | null>;
+  cache: DiagramCache;
+}) {
   const id = `diagram-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [layout, setLayout] = useState<Layout | "">("");
   const [routing, setRouting] = useState("");
-  const [rendered, setRendered] = useState<{
-    source: string;
-    svg: string;
-    diagramType: string;
-    documentLayout?: string;
-  }>();
-  const [failedSource, setFailedSource] = useState<string>();
+  const [rendered, setRendered] = useState<DiagramImage>();
+  const [finished, setFinished] = useState<{ key: string; result: DiagramResult }>();
+  const [showLabels, setShowLabels] = useState(false);
   const [zoom, setZoom] = useState<number | null>(null);
   const [fittedZoomPercent, setFittedZoomPercent] = useState(100);
   const autoFit = zoom === null;
   const zoomPercent = zoom ?? 100;
-  const currentDiagram = rendered?.source === source ? rendered : undefined;
-  const svg = currentDiagram?.svg;
-  const renderFailed = failedSource === source;
-  const showLayout = currentDiagram && layoutDiagramTypes.has(currentDiagram.diagramType);
-  const isFlowchart = currentDiagram?.diagramType === "flowchart-v2" || currentDiagram?.diagramType === "flowchart-elk";
-  const effectiveLayout = layout || currentDiagram?.documentLayout;
+  const documentLayout = rendered?.documentLayout;
+  const effectiveLayout = layout || documentLayout;
+  const edgeRouting = effectiveLayout === "layered" ? layeredRoutingOptions.find(({ value }) => value === routing)?.value : undefined;
+  const curve = effectiveLayout === "dagre" ? dagreCurveOptions.find(({ value }) => value === routing)?.value : undefined;
+  const request = useMemo<DiagramRequest>(() => ({ source, layout: layout || undefined, edgeRouting, curve }),
+    [source, layout, edgeRouting, curve]);
+  const key = useMemo(() => JSON.stringify(request), [request]);
+  const cached = cache.get(key);
+  const result = finished?.key === key ? finished.result : cached;
+  const image = result && "image" in result ? result.image : rendered;
+  const error = result && "error" in result ? explanations[result.error] : undefined;
+  const imageUrl = useMemo(() => image ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(image.svg)}` : undefined, [image]);
+  const showLayout = image && layoutDiagramTypes.has(image.diagramType);
+  const isFlowchart = image?.diagramType === "flowchart-v2" || image?.diagramType === "flowchart-elk";
   const layered = showLayout && effectiveLayout === "layered";
-  const dagreFlowchart = currentDiagram?.diagramType === "flowchart-v2" && effectiveLayout === "dagre";
+  const dagreFlowchart = image?.diagramType === "flowchart-v2" && effectiveLayout === "dagre";
   const routingOptions = layered ? layeredRoutingOptions : dagreFlowchart ? dagreCurveOptions : undefined;
-  const edgeRouting = layered ? layeredRoutingOptions.find(({ value }) => value === routing)?.value : undefined;
-  const curve = dagreFlowchart ? dagreCurveOptions.find(({ value }) => value === routing)?.value : undefined;
-  const documentSettings = useRef<{ source: string; layout?: string } | undefined>(undefined);
-  const renderCount = useRef(0);
   const frame = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
-  const viewport = useRef<HTMLDivElement>(null);
+  const sourceNotice = error && (
+    <div className="diagram-error">
+      <p role="status" data-markdown-copy-ignore>{error}</p>
+      <pre><code className="language-mermaid">{source}</code></pre>
+    </div>
+  );
 
   useEffect(() => {
-    let active = true;
-
-    async function renderDiagram() {
-      try {
-        const mermaid = await loadMermaid();
-        await document.fonts.ready;
-        if (!active) return;
-        // The extra directive applies only to this render. Mermaid merges it after the document config.
-        const compact = layout === "compact-elk";
-        const overrides = compact ? {
-          layout: "elk",
-          htmlLabels: false,
-          flowchart: { wrappingWidth: 200, padding: 8 },
-        } : {
-          layout: layout || undefined,
-          layered: edgeRouting && { edgeRouting },
-          flowchart: curve && { curve },
-        };
-        const renderSource = layout || edgeRouting || curve
-          ? `${source}\n%%{init: ${JSON.stringify(overrides)}}%%\n`
-          : source;
-        const renderId = `${id}-${++renderCount.current}`;
-        const result = compact
-          ? await renderCompactElk(mermaid, renderId, renderSource)
-          : await mermaid.render(renderId, renderSource);
-        if (!active) return;
-        if (documentSettings.current?.source !== source && layoutDiagramTypes.has(result.diagramType)) {
-          const parsed = await mermaid.parse(source, { suppressErrors: true });
-          if (!active) return;
-          documentSettings.current = { source, layout: parsed ? parsed.config.layout : undefined };
-        }
-        const settings = documentSettings.current;
-        setRendered({
-          source,
-          svg: result.svg,
-          diagramType: result.diagramType,
-          documentLayout: settings?.source === source ? settings.layout : undefined,
-        });
-        setFailedSource(undefined);
-      } catch {
-        if (active) setFailedSource(source);
-      }
+    const saved = cache.get(key);
+    if (saved) {
+      if ("image" in saved) setRendered(saved.image);
+      return;
     }
-
-    void renderDiagram();
-    return () => { active = false; };
-  }, [curve, edgeRouting, id, layout, source]);
-
-  useLayoutEffect(() => {
-    const element = viewport.current?.querySelector("svg");
-    if (!element) return;
-
-    // The toolbar uses the original width, while the SVG can fill more of the window as it scales.
-    const { width, height } = element.viewBox.baseVal;
-    if (width > 0 && height > 0) {
-      const naturalWidth = Math.ceil(width);
-      const scale = zoomPercent / 100;
-      frame.current?.style.setProperty("--diagram-natural-width", `${naturalWidth}px`);
-      element.setAttribute("width", String(naturalWidth * scale));
-      element.setAttribute("height", String(Math.ceil(height) * scale));
-      element.style.removeProperty("max-width");
-    }
-  }, [svg, zoomPercent]);
+    return queueDiagram(request, frame.current!, (next) => {
+      cache.set(key, next);
+      setFinished({ key, result: next });
+      if ("image" in next) setRendered(next.image);
+    });
+  }, [cache, key, request]);
 
   useLayoutEffect(() => {
     const diagram = panel.current;
@@ -150,7 +94,7 @@ export function MermaidDiagram({ source, reader }: { source: string; reader: Ref
     const diagramFrame = frame.current;
     const readerElement = reader.current;
     if (!diagram || !controls || !diagramFrame || !readerElement) return;
-    const naturalWidth = Math.ceil(viewport.current?.querySelector("svg")?.viewBox.baseVal.width ?? 0);
+    const naturalWidth = image?.width ?? 0;
 
     const fitToReader = () => {
       const { left, width } = diagramFrame.getBoundingClientRect();
@@ -178,21 +122,16 @@ export function MermaidDiagram({ source, reader }: { source: string; reader: Ref
     resize.observe(diagramFrame);
     resize.observe(readerElement);
     return () => resize.disconnect();
-  }, [reader, svg]);
+  }, [reader, image]);
 
-  if (!svg && renderFailed) {
-    return (
-      <div className="diagram-error">
-        <p role="status" data-markdown-copy-ignore>Could not render the Mermaid diagram.</p>
-        <pre><code className="language-mermaid">{source}</code></pre>
-      </div>
-    );
+  if (!image) {
+    return <div ref={frame} data-markdown-diagram={error ? undefined : id} data-markdown-source={source}>
+      {sourceNotice ?? <p role="status" data-diagram-loading="true" data-markdown-copy-ignore>Rendering Mermaid diagram…</p>}
+    </div>;
   }
 
-  if (!svg) return <p role="status" data-diagram-loading="true" data-markdown-copy-ignore>Rendering Mermaid diagram…</p>;
-
   return (
-    <div className="diagram-frame" ref={frame}>
+    <div className="diagram-frame" ref={frame} style={{ ["--diagram-natural-width" as string]: `${image.width}px` }}>
       <div className="diagram-toolbar" ref={toolbar} data-markdown-copy-ignore>
         <div className="diagram-controls">
           {(showLayout || isFlowchart) && (
@@ -226,6 +165,8 @@ export function MermaidDiagram({ source, reader }: { source: string; reader: Ref
             aria-pressed={autoFit}
             onClick={() => setZoom(null)}
           >Fit to Width</button>
+          <button type="button" aria-expanded={showLabels} aria-controls={`${id}-labels`}
+            onClick={() => setShowLabels((shown) => !shown)}>Labels</button>
           <input
             type="range"
             min={ZOOM_STEP}
@@ -240,22 +181,26 @@ export function MermaidDiagram({ source, reader }: { source: string; reader: Ref
         </div>
       </div>
       <div className="diagram-panel" ref={panel}>
-        {renderFailed && (
-          <p className="diagram-settings-error" role="status" data-markdown-copy-ignore>
-            Could not apply the diagram settings.
-          </p>
-        )}
-        <div
+        {sourceNotice ?? <div
           className="diagram-scroll"
           data-fit-width={autoFit ? "" : undefined}
-          ref={viewport}
           role="region"
           aria-label="Mermaid diagram"
           data-markdown-diagram={id}
           data-markdown-source={source}
           tabIndex={0}
-          dangerouslySetInnerHTML={{ __html: svg }}
-        />
+        >
+          <img alt={image.description} src={imageUrl} draggable={false}
+            width={Math.round(image.width * zoomPercent / 100)} height={Math.round(image.height * zoomPercent / 100)}
+            onError={() => {
+              if (!result || !("image" in result)) return;
+              const invalid = { error: "invalid" } as const;
+              cache.set(key, invalid);
+              setFinished({ key, result: invalid });
+              setRendered(undefined);
+            }} />
+          <div id={`${id}-labels`} className="diagram-labels" hidden={!showLabels}>{showLabels && image.description}</div>
+        </div>}
       </div>
     </div>
   );

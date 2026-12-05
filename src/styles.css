@@ -313,19 +313,9 @@ code { font: .9em var(--mono); }
 .diagram-controls select { min-inline-size: 0; }
 .diagram-controls button[aria-pressed="true"] { background: #eff3ea; color: var(--accent); }
 
-.diagram-settings-error { margin: .35rem .7rem 0; color: #813727; }
-
 .diagram-scroll { overflow: auto; padding-block: .8rem; }
-.diagram-scroll > svg { display: block; margin-inline: auto; }
-.diagram-scroll[data-fit-width] > svg { max-inline-size: 100%; block-size: auto; }
-
-.diagram-scroll > svg[data-compact-elk] .compact-elk-decision > rect {
-  stroke-dasharray: 1 3 !important;
-  stroke-linecap: round;
-}
-
-/* Mermaid measures labels outside the viewer and checks the wrap width for exact
-   equality. Allow wrapping during measurement when display scaling rounds it. */
-foreignObject :is(.nodeLabel, .edgeLabel) { white-space: break-spaces; }
+.diagram-scroll > img { display: block; margin-inline: auto; }
+.diagram-scroll[data-fit-width] > img { max-inline-size: 100%; height: auto; }
+.diagram-labels { padding: .5rem .75rem 0; white-space: pre-line; }
 
 .diagram-error p { margin-bottom: .35rem; color: #813727; }

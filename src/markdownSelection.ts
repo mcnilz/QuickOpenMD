@@ -60,8 +60,7 @@ function restoreMarkdownDiagrams(fragment: DocumentFragment, article: HTMLElemen
       pre.append(code);
       diagram.replaceWith(pre);
     } else {
-      // A partial selection inside a diagram contains rendered labels.
-      for (const decoration of diagram.querySelectorAll("style, defs, title, desc")) decoration.remove();
+      // Only the selectable label text can be partially selected inside an image view.
       diagram.replaceWith(document.createTextNode(diagram.textContent ?? ""));
     }
   }

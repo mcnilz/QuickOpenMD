@@ -1,10 +1,11 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import type { RefObject } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { DocumentMetadata, readFrontmatter } from "./DocumentMetadata";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { DiagramCache } from "./diagramQueue";
 
 function relativeMarkdownPath(href: string): string | undefined {
   try {
@@ -18,7 +19,7 @@ function relativeMarkdownPath(href: string): string | undefined {
 export type LinkDestination = "currentWindow" | "newWindow";
 type OpenLink = (path: string, destination: LinkDestination) => void;
 
-function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: OpenLink): Components {
+function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: OpenLink, diagrams: DiagramCache): Components {
   return {
     a({ children, href }) {
       const path = href && relativeMarkdownPath(href);
@@ -58,7 +59,7 @@ function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: Ope
         Array.isArray(code.properties.className) && code.properties.className.includes("language-mermaid")
       ) {
         const source = code.children.map((part) => part.type === "text" ? part.value : "").join("");
-        return <MermaidDiagram key={source} source={source} reader={reader} />;
+        return <MermaidDiagram key={source} source={source} reader={reader} cache={diagrams} />;
       }
       return <pre>{children}</pre>;
     },
@@ -81,7 +82,8 @@ export const MarkdownDocument = memo(function MarkdownDocument({
   reader: RefObject<HTMLElement | null>;
   openLink: OpenLink;
 }) {
-  const components = useMemo(() => markdownComponents(reader, openLink), [reader, openLink]);
+  const [diagrams] = useState(() => new DiagramCache());
+  const components = useMemo(() => markdownComponents(reader, openLink, diagrams), [reader, openLink, diagrams]);
   const frontmatter = useMemo(() => readFrontmatter(text), [text]);
   return (
     <article className="markdown-body">

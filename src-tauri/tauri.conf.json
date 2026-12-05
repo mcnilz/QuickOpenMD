@@ -4,7 +4,7 @@
   "version": "0.1.1",
   "identifier": "de.mschnabel.quickopenmd",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run build && npm run dev",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"

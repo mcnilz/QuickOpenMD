@@ -1,0 +1,2 @@
+/* Permit labels to wrap when display scaling rounds the measured width. */
+foreignObject :is(.nodeLabel, .edgeLabel) { white-space: break-spaces; }

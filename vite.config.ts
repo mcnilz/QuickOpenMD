@@ -58,5 +58,11 @@ export default defineConfig({
   build: {
     // Keep Vite's output compatible with the minimum WebView2 version supported by Tauri.
     target: "chrome105",
+    rollupOptions: {
+      input: {
+        viewer: fileURLToPath(new URL("index.html", import.meta.url)),
+        mermaidRenderer: fileURLToPath(new URL("mermaid-renderer.html", import.meta.url)),
+      },
+    },
   },
 });

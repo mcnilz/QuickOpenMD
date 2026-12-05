@@ -3,6 +3,7 @@
 mod document_watcher;
 mod documents;
 mod file_associations;
+mod mermaid_renderer;
 mod viewer_window;
 
 use documents::{
@@ -15,6 +16,9 @@ use std::{path::PathBuf, sync::Mutex};
 use tauri::{DragDropEvent, Manager, RunEvent, WindowEvent};
 
 fn main() {
+    if mermaid_renderer::handle_process_mode() {
+        return;
+    }
     let mut viewers = ViewerWindows::default();
     let startup = std::env::args_os()
         .nth(1)
@@ -22,6 +26,7 @@ fn main() {
 
     tauri::Builder::default()
         .manage(Mutex::new(viewers))
+        .manage(mermaid_renderer::DiagramJobs::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             if let Some(path) = args.get(1) {
                 open_activation(app, PathBuf::from(cwd).join(path));
@@ -37,7 +42,12 @@ fn main() {
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                 open_drop(window.app_handle(), window.label().into(), paths.clone());
             }
-            WindowEvent::Destroyed => viewer_windows(window.app_handle()).remove(window.label()),
+            WindowEvent::Destroyed => {
+                window
+                    .state::<mermaid_renderer::DiagramJobs>()
+                    .close(window.label());
+                viewer_windows(window.app_handle()).remove(window.label());
+            }
             _ => (),
         })
         .invoke_handler(tauri::generate_handler![
@@ -46,7 +56,9 @@ fn main() {
             open_markdown_link,
             go_back,
             resolve_drop,
-            set_file_associations
+            set_file_associations,
+            mermaid_renderer::render_mermaid,
+            mermaid_renderer::cancel_mermaid
         ])
         .setup(move |app| {
             watch_documents(app.handle());
@@ -56,7 +68,7 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("Could not start QuickOpenMD")
         .run(|app, event| {
             if matches!(event, RunEvent::Exit)
@@ -75,4 +87,8 @@ fn main() {
                 api.prevent_exit();
             }
         });
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
