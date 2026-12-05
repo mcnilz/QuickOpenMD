@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
 import type { DocumentView, DropChoice } from "../src/App";
-import type { DiagramRequest, DiagramResult } from "../src/mermaidRenderTypes";
+import type { DiagramRequest, DiagramReply } from "../src/mermaidRenderTypes";
 import { serveMermaidRenderer } from "./serve-mermaid-renderer";
 
 async function serveViewer(
@@ -16,7 +16,7 @@ async function serveViewer(
     drops?: { choice: DropChoice; view: DocumentView }[];
   } = {},
   canSetFileAssociations = true,
-  renderOverride?: (request: DiagramRequest) => Promise<DiagramResult>,
+  renderOverride?: (request: DiagramRequest) => Promise<DiagramReply>,
 ) {
   const externalRequests: string[] = [];
   const jobs = new Map<number, Page>();
@@ -623,7 +623,7 @@ test("keeps completed diagrams and failed-source fallbacks through a surrounding
     if (source.includes("Over budget")) return { error: "timeout" };
     return { image: {
       svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text x="3" y="20">Still readable</text></svg>',
-      width: 120, height: 40, diagramType: "flowchart-v2", description: "Still readable",
+      width: 120, height: 40, diagramType: "flowchart-v2", description: "Still readable", labels: "Still readable",
     } };
   });
   await page.goto("/");
@@ -636,7 +636,7 @@ test("keeps completed diagrams and failed-source fallbacks through a surrounding
   const completed = await image.getAttribute("src");
 
   await page.evaluate((document) => window.dispatchEvent(new CustomEvent("test-refresh", {
-    detail: { document: { ...document, text: `# Surrounding text changed\n\n${document.text}` }, error: null },
+    detail: { document: { ...document, text: `# Surrounding text changed\n\n\`\`\`text\nInserted fenced code\n\`\`\`\n\n${document.text}` }, error: null },
   })), document);
   await expect(page.getByRole("heading", { name: "Surrounding text changed" })).toBeVisible();
   await expect(image).toHaveAttribute("src", completed!);
@@ -656,10 +656,13 @@ test("prioritizes the diagram in view and drops an obsolete queued render", asyn
   await serveViewer(page, [{ document, error: null }], [], {}, true, async ({ source }) => {
     const label = source.match(/\[(.+)\]/)![1];
     requests.push(label);
-    if (label === "First diagram") await firstRender;
+    if (label === "First diagram" && requests.length === 1) {
+      await firstRender;
+      return { deferred: true };
+    }
     return { image: {
       svg: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" /></svg>',
-      width: 120, height: 40, diagramType: "flowchart-v2", description: label,
+      width: 120, height: 40, diagramType: "flowchart-v2", description: label, labels: label,
     } };
   });
   await page.goto("/");
@@ -672,7 +675,9 @@ test("prioritizes the diagram in view and drops an obsolete queued render", asyn
   releaseFirst();
   await expect(page.getByRole("img", { name: "Visible diagram" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Replacement diagram" })).toBeAttached();
-  expect(requests).toEqual(["First diagram", "Visible diagram", "Replacement diagram"]);
+  await expect(page.getByRole("img", { name: "First diagram" })).toBeAttached();
+  expect(requests.slice(0, 2)).toEqual(["First diagram", "Visible diagram"]);
+  expect(requests).not.toContain("Obsolete diagram");
 });
 
 const scaledDisplayTest = test.extend({

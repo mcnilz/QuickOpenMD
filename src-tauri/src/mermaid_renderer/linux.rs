@@ -105,11 +105,7 @@ impl Group {
                 .output()
                 .ok();
             let _ = send.send(result.is_some_and(|output| output.stdout == b"oom-kill\n"));
-            let _ = Command::new("systemctl")
-                .args(["--user", "reset-failed", &unit])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            reset_failed_scope(&unit);
         });
         in_cgroup
             || receive
@@ -137,7 +133,8 @@ impl Group {
     }
 
     pub(super) fn memory_exhausted(&self) -> bool {
-        self.directory
+        let exhausted = self
+            .directory
             .as_ref()
             .and_then(|directory| fs::read_to_string(directory.join("memory.events")).ok())
             .is_some_and(|events| {
@@ -145,7 +142,12 @@ impl Group {
                     line.strip_prefix("oom_kill ")
                         .is_some_and(|value| value != "0")
                 })
-            })
+            });
+        if exhausted {
+            let unit = self.unit.clone();
+            std::thread::spawn(move || reset_failed_scope(&unit));
+        }
+        exhausted
     }
 
     pub(super) fn terminate(&self) {
@@ -166,6 +168,14 @@ impl Group {
                 .status();
         });
     }
+}
+
+fn reset_failed_scope(unit: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub(super) fn system_usage() -> Option<SystemUsage> {

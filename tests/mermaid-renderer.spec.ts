@@ -11,6 +11,19 @@ test("the renderer returns a bounded image and a text alternative without active
   const { image } = result;
   expect(image.svg).toContain("<svg");
   expect(image.svg).not.toContain("example.invalid");
+  const positions = await page.evaluate((source) => {
+    const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
+    const svg = document.importNode(parsed.documentElement, true);
+    document.body.append(svg);
+    const bounds = svg.getBoundingClientRect();
+    return [...svg.querySelectorAll(".node")].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: box.x, clipped: box.left < bounds.left - 1 || box.right > bounds.right + 1 };
+    });
+  }, image.svg);
+  expect(positions).toHaveLength(2);
+  expect(positions.map(({ clipped }) => clipped)).toEqual([false, false]);
+  expect(new Set(positions.map(({ x }) => x)).size).toBe(2);
   expect(image.description).toMatch(/Start.*End/s);
   expect(image.width).toBeGreaterThan(0);
   expect(image.height).toBeGreaterThan(0);

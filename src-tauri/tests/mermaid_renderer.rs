@@ -1,7 +1,7 @@
 #![cfg(debug_assertions)]
 
 use serde_json::Value;
-use std::{io::Read, net::TcpListener, process::Command};
+use std::{env, fs, io::Read, net::TcpListener, process::Command};
 
 fn probe(mode: &str, source: &str) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_QuickOpenMD"))
@@ -34,6 +34,38 @@ fn native_renderer_returns_an_image_without_opening_diagram_links() {
     if let Ok((mut stream, _)) = observer.accept() {
         let mut bytes = [0; 1024];
         stream.set_nonblocking(true).unwrap();
+        let size = stream.read(&mut bytes).unwrap_or_default();
+        panic!(
+            "Unexpected renderer connection: {}",
+            String::from_utf8_lossy(&bytes[..size])
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native graphical session"]
+fn native_renderer_blocks_file_and_viewer_access_and_outbound_requests() {
+    let file = env::temp_dir().join(format!("quickopenmd-boundary-{}.txt", std::process::id()));
+    fs::write(&file, "File access fixture").unwrap();
+    let observer = TcpListener::bind("127.0.0.1:0").unwrap();
+    observer.set_nonblocking(true).unwrap();
+    let path = file.to_string_lossy().replace('\\', "/");
+    let result = probe(
+        "--probe-mermaid-boundary",
+        &serde_json::json!({
+            "file": format!("file:///{}", path.trim_start_matches('/')),
+            "observer": format!("http://{}", observer.local_addr().unwrap()),
+        })
+        .to_string(),
+    );
+    fs::remove_file(file).unwrap();
+    assert_eq!(
+        result["image"]["description"], "All boundary checks blocked",
+        "{result}"
+    );
+    if let Ok((mut stream, _)) = observer.accept() {
+        stream.set_nonblocking(true).unwrap();
+        let mut bytes = [0; 1024];
         let size = stream.read(&mut bytes).unwrap_or_default();
         panic!(
             "Unexpected renderer connection: {}",

@@ -3,6 +3,7 @@ import { registerCompactElkLayout, renderCompactElk } from "./compactElkLayout";
 import { layoutDiagramTypes } from "./mermaidRenderTypes";
 import type { DiagramRequest, DiagramResult } from "./mermaidRenderTypes";
 import "./mermaidRenderer.css";
+import diagramStyles from "./mermaidRenderer.css?inline";
 
 const MAX_SOURCE_BYTES = 64 * 1024;
 const MAX_SVG_BYTES = 2 * 1024 * 1024;
@@ -55,10 +56,18 @@ async function render({ source, layout, edgeRouting, curve }: DiagramRequest, sv
     return { error: "size" };
   }
 
-  for (const link of svg.querySelectorAll("a")) link.replaceWith(...link.childNodes);
+  for (const link of svg.querySelectorAll("a")) {
+    // Mermaid can put the node's positioning and styling on its link wrapper.
+    const group = svg.ownerDocument.createElementNS(SVG_NS, "g");
+    for (const name of ["id", "class", "style", "transform", "data-look"]) {
+      const value = link.getAttribute(name);
+      if (value !== null) group.setAttribute(name, value);
+    }
+    group.append(...link.childNodes);
+    link.replaceWith(group);
+  }
   const style = svg.ownerDocument.createElementNS(SVG_NS, "style");
-  style.textContent = `
-    foreignObject :is(.nodeLabel, .edgeLabel) { white-space: break-spaces; }
+  style.textContent = `${diagramStyles}
     [data-compact-elk] .compact-elk-decision > rect {
       stroke-dasharray: 1 3 !important; stroke-linecap: round;
     }`;
@@ -69,7 +78,8 @@ async function render({ source, layout, edgeRouting, curve }: DiagramRequest, sv
   for (const decoration of labels.querySelectorAll("style, defs, title, desc")) decoration.remove();
   const labelElements = [...labels.querySelectorAll("text, foreignObject")]
     .filter((element) => !element.parentElement?.closest("text, foreignObject"));
-  const description = [svg.querySelector("desc")?.textContent?.trim(), ...labelElements.map(labelText)]
+  const labelList = labelElements.map(labelText).filter(Boolean).join("\n");
+  const description = [svg.querySelector("desc")?.textContent?.trim(), labelList]
     .filter(Boolean).join("\n").slice(0, 2048) || "Mermaid diagram";
 
   const image = new XMLSerializer().serializeToString(svg);
@@ -79,6 +89,7 @@ async function render({ source, layout, edgeRouting, curve }: DiagramRequest, sv
     width: Math.ceil(width),
     height: Math.ceil(height),
     description,
+    labels: labelList || description,
     diagramType: result.diagramType,
     documentLayout: layoutDiagramTypes.has(result.diagramType) ? parsed.config.layout : undefined,
   } };

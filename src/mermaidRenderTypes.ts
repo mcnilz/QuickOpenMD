@@ -11,12 +11,14 @@ export type DiagramImage = {
   diagramType: string;
   documentLayout?: string;
   description: string;
+  labels: string;
   width: number;
   height: number;
 };
 
 export type DiagramFailure = "invalid" | "size" | "timeout" | "memory" | "unavailable" | "interrupted";
 export type DiagramResult = { image: DiagramImage } | { error: DiagramFailure };
+export type DiagramReply = DiagramResult | { deferred: true };
 
 export const layoutDiagramTypes = new Set([
   "flowchart-v2", "classDiagram", "stateDiagram", "er", "requirement", "mindmap", "usecase", "agentflow",

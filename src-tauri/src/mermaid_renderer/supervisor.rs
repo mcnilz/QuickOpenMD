@@ -28,15 +28,12 @@ pub(super) fn render(
     if request.source.len() > MAX_SOURCE_BYTES {
         return Reply::Error(Failure::Size);
     }
-    loop {
-        if cancelled() {
-            return Reply::Error(Failure::Interrupted);
-        }
-        pressure.observe(None);
-        if !pressure.paused {
-            break;
-        }
-        thread::sleep(POLL_DELAY);
+    if cancelled() {
+        return Reply::Error(Failure::Interrupted);
+    }
+    pressure.observe(None);
+    if pressure.paused {
+        return Reply::Deferred(true);
     }
     match run(request, cancelled, pressure, DEADLINE, MEMORY_LIMIT, "") {
         Ok(reply) => reply,
@@ -50,16 +47,43 @@ pub(super) fn render(
 }
 
 #[cfg(debug_assertions)]
-pub(super) fn probe(request: DiagramRequest, mode: &str) -> Reply {
+pub(super) enum Probe {
+    Render,
+    Interrupt,
+    Timeout,
+    Memory,
+    Crash,
+    InvalidOutput,
+    Boundary,
+}
+
+#[cfg(debug_assertions)]
+impl Probe {
+    pub(super) fn from_flag(flag: &str) -> Option<Self> {
+        Some(match flag.strip_prefix("--probe-mermaid-")? {
+            "renderer" => Self::Render,
+            "interrupt" => Self::Interrupt,
+            "timeout" => Self::Timeout,
+            "memory" => Self::Memory,
+            "crash" => Self::Crash,
+            "invalid-output" => Self::InvalidOutput,
+            "boundary" => Self::Boundary,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn probe(request: DiagramRequest, mode: Probe) -> Reply {
     let mut pressure = Pressure::default();
     let started = Instant::now();
     match mode {
-        "--probe-mermaid-interrupt" => render(
+        Probe::Interrupt => render(
             request,
             || started.elapsed() >= Duration::from_millis(250),
             &mut pressure,
         ),
-        "--probe-mermaid-timeout" => run(
+        Probe::Timeout => run(
             request,
             || false,
             &mut pressure,
@@ -68,7 +92,7 @@ pub(super) fn probe(request: DiagramRequest, mode: &str) -> Reply {
             "stall",
         )
         .unwrap_or(Reply::Error(Failure::Unavailable)),
-        "--probe-mermaid-memory" => run(
+        Probe::Memory => run(
             request,
             || false,
             &mut pressure,
@@ -77,7 +101,7 @@ pub(super) fn probe(request: DiagramRequest, mode: &str) -> Reply {
             "memory",
         )
         .unwrap_or(Reply::Error(Failure::Unavailable)),
-        "--probe-mermaid-crash" => run(
+        Probe::Crash => run(
             request,
             || false,
             &mut pressure,
@@ -86,7 +110,7 @@ pub(super) fn probe(request: DiagramRequest, mode: &str) -> Reply {
             "crash",
         )
         .unwrap_or(Reply::Error(Failure::Unavailable)),
-        "--probe-mermaid-invalid-output" => run(
+        Probe::InvalidOutput => run(
             request,
             || false,
             &mut pressure,
@@ -95,7 +119,16 @@ pub(super) fn probe(request: DiagramRequest, mode: &str) -> Reply {
             "invalid-output",
         )
         .unwrap_or(Reply::Error(Failure::Unavailable)),
-        _ => render(request, || false, &mut pressure),
+        Probe::Boundary => run(
+            request,
+            || false,
+            &mut pressure,
+            DEADLINE,
+            MEMORY_LIMIT,
+            "boundary",
+        )
+        .unwrap_or(Reply::Error(Failure::Unavailable)),
+        Probe::Render => render(request, || false, &mut pressure),
     }
 }
 
@@ -253,9 +286,23 @@ mod tests {
         }
         assert!(pressure.paused);
 
-        pressure.evaluate(Some(system), None, None);
+        let next = SystemUsage {
+            cpu_total: 100,
+            cpu_idle: 60,
+            ..system
+        };
+        let later = SystemUsage {
+            cpu_total: 200,
+            cpu_idle: 120,
+            ..system
+        };
+        pressure.evaluate(Some(next), Some(system), None);
         assert!(pressure.paused);
-        pressure.evaluate(Some(system), None, None);
+        pressure.evaluate(None, Some(next), None);
+        pressure.evaluate(None, None, None);
+        assert!(pressure.paused);
+        pressure.evaluate(Some(next), Some(system), None);
+        pressure.evaluate(Some(later), Some(next), None);
         assert!(!pressure.paused);
     }
 }
@@ -310,11 +357,12 @@ impl Pressure {
             return;
         }
         let host = platform::system_usage();
-        let previous = self
-            .last_sample
-            .replace(Instant::now())
-            .filter(|last| last.elapsed() < SAMPLE_INTERVAL * 3)
-            .and(self.previous);
+        let last = self.last_sample.replace(Instant::now());
+        if last.is_some_and(|last| last.elapsed() >= SAMPLE_INTERVAL * 3) {
+            self.consecutive = 0;
+            self.previous = None;
+        }
+        let previous = self.previous;
         self.previous = host;
         self.evaluate(host, previous, renderer);
         if let Some(renderer) = renderer {
@@ -345,6 +393,14 @@ impl Pressure {
         let large_renderer = renderer.is_some_and(|usage| {
             usage.memory >= MEMORY_LIMIT as u64 * 3 / 4 && usage.growth >= 128 * MIB
         });
+        if !busy_cpu
+            && !low_memory
+            && !large_renderer
+            && (host.is_none() || self.paused && cpu_busy.is_none())
+        {
+            self.consecutive = 0;
+            return;
+        }
         if (busy_cpu || low_memory || large_renderer) == self.paused {
             self.consecutive = 0;
         } else {

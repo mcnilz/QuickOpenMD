@@ -75,6 +75,8 @@ export function MermaidDiagram({ source, reader, cache }: {
     </div>
   );
 
+  useLayoutEffect(() => cache.retain(source, key), [cache, key, source]);
+
   useEffect(() => {
     const saved = cache.get(key);
     if (saved) {
@@ -82,11 +84,11 @@ export function MermaidDiagram({ source, reader, cache }: {
       return;
     }
     return queueDiagram(request, frame.current!, (next) => {
-      cache.set(key, next);
+      cache.set(source, key, next);
       setFinished({ key, result: next });
       if ("image" in next) setRendered(next.image);
     });
-  }, [cache, key, request]);
+  }, [cache, key, request, source]);
 
   useLayoutEffect(() => {
     const diagram = panel.current;
@@ -195,11 +197,11 @@ export function MermaidDiagram({ source, reader, cache }: {
             onError={() => {
               if (!result || !("image" in result)) return;
               const invalid = { error: "invalid" } as const;
-              cache.set(key, invalid);
+              cache.set(source, key, invalid);
               setFinished({ key, result: invalid });
               setRendered(undefined);
             }} />
-          <div id={`${id}-labels`} className="diagram-labels" hidden={!showLabels}>{showLabels && image.description}</div>
+          <div id={`${id}-labels`} className="diagram-labels" hidden={!showLabels}>{showLabels && image.labels}</div>
         </div>}
       </div>
     </div>

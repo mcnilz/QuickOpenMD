@@ -12,11 +12,13 @@ use std::{
     collections::HashMap,
     env, io,
     io::{BufRead, Read, Write},
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
+    time::Duration,
 };
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, webview::NewWindowResponse};
 
@@ -76,6 +78,7 @@ pub(crate) struct Image {
     width: u32,
     height: u32,
     description: String,
+    labels: String,
     diagram_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     document_layout: Option<String>,
@@ -97,6 +100,7 @@ pub(crate) enum Failure {
 pub(crate) enum Reply {
     Image(Image),
     Error(Failure),
+    Deferred(bool),
 }
 
 #[derive(Default)]
@@ -168,7 +172,7 @@ fn validate_reply(payload: &[u8]) -> Reply {
             }
         }
         Ok(Reply::Error(error)) => Reply::Error(error),
-        Err(_) => Reply::Error(Failure::Invalid),
+        Ok(Reply::Deferred(_)) | Err(_) => Reply::Error(Failure::Invalid),
     }
 }
 
@@ -184,14 +188,10 @@ pub(crate) fn handle_process_mode() -> bool {
             true
         }
         #[cfg(debug_assertions)]
-        Some(
-            mode @ ("--probe-mermaid-renderer"
-            | "--probe-mermaid-interrupt"
-            | "--probe-mermaid-timeout"
-            | "--probe-mermaid-memory"
-            | "--probe-mermaid-crash"
-            | "--probe-mermaid-invalid-output"),
-        ) => {
+        Some(flag) => {
+            let Some(probe) = supervisor::Probe::from_flag(flag) else {
+                return false;
+            };
             let source = args
                 .next()
                 .unwrap_or_default()
@@ -203,7 +203,7 @@ pub(crate) fn handle_process_mode() -> bool {
                 edge_routing: None,
                 curve: None,
             };
-            let outcome = supervisor::probe(request, mode);
+            let outcome = supervisor::probe(request, probe);
             write_line(&outcome).expect("write renderer probe result");
             true
         }
@@ -232,6 +232,9 @@ fn run_child(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         "mermaid://localhost/mermaid-renderer.html"
     })?;
     let page_url = render_url.clone();
+    let proxy = offline_proxy()?;
+    #[cfg(debug_assertions)]
+    let testing_boundary = env::var("QUICKOPENMD_RENDERER_PROBE").as_deref() == Ok("boundary");
     let app = tauri::Builder::default()
         .invoke_system("")
         .register_uri_scheme_protocol("mermaid", move |ctx, incoming| {
@@ -242,6 +245,25 @@ fn run_child(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 .header("X-DNS-Prefetch-Control", "off")
                 .header("Cache-Control", "no-store");
             let path = incoming.uri().path().trim_start_matches('/');
+            #[cfg(debug_assertions)]
+            if testing_boundary && incoming.method() == Method::GET {
+                match path {
+                    RENDERER_PAGE => return response
+                        .header("Content-Type", "text/html")
+                        .body(
+                            b"<!doctype html><script type=module src=/boundary-probe.js></script>"
+                                .to_vec(),
+                        )
+                        .unwrap(),
+                    "boundary-probe.js" => {
+                        return response
+                            .header("Content-Type", "text/javascript")
+                            .body(include_bytes!("mermaid_renderer/boundary_probe.js").to_vec())
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
             match (incoming.method(), path) {
                 (&Method::GET, "request") => {
                     if let Some(bytes) = ctx
@@ -291,7 +313,7 @@ fn run_child(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         })
         .setup(move |app| {
             let navigation = page_url.clone();
-            let window = WebviewWindowBuilder::new(
+            let builder = WebviewWindowBuilder::new(
                 app,
                 "mermaid-renderer",
                 WebviewUrl::External(Url::parse("about:blank")?),
@@ -302,8 +324,15 @@ fn run_child(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             .data_directory(profile)
             .disable_drag_drop_handler()
             .on_navigation(move |url| url.as_str() == "about:blank" || *url == navigation)
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .build()?;
+            .on_new_window(|_, _| NewWindowResponse::Deny);
+            #[cfg(windows)]
+            let builder = builder.additional_browser_args(&format!(
+                "--proxy-server={proxy} --proxy-bypass-list=<-loopback> --disable-background-networking \
+                 --host-resolver-rules=\"MAP * ~NOTFOUND\""
+            ));
+            #[cfg(target_os = "linux")]
+            let builder = builder.proxy_url(proxy);
+            let window = builder.build()?;
             let ready = platform::prepare_webview(&window, &page_url)?;
             write_line(&ready)?;
 
@@ -330,6 +359,23 @@ fn run_child(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 struct RendererInput(Mutex<Option<Vec<u8>>>);
+
+fn offline_proxy() -> io::Result<Url> {
+    // Both engines can open speculative connections before navigation policy callbacks.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    std::thread::Builder::new()
+        .name("mermaid-offline-proxy".into())
+        .spawn(move || {
+            for mut connection in listener.incoming().map_while(Result::ok) {
+                let _ = connection.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = connection.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        })?;
+    Url::parse(&format!("http://{address}")).map_err(io::Error::other)
+}
 
 #[cfg(debug_assertions)]
 fn simulate_renderer_fault() -> io::Result<()> {
