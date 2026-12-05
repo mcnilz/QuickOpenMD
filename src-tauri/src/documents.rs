@@ -1,16 +1,18 @@
+use crate::document_watcher::{DocumentWatch, DocumentWatcher};
+use crate::viewer_window::build_viewer;
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    thread,
-    time::Duration,
 };
-use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, ipc::Channel};
+use tauri::{AppHandle, Manager, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
+const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
 
 pub(crate) struct OpenRequest {
     label: String,
@@ -226,12 +228,15 @@ pub(crate) struct DocumentView {
     document: Option<Document>,
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dropped_file: Option<String>,
 }
 
 struct DocumentPath {
     requested: PathBuf,
     canonical: Option<PathBuf>,
+    watch: Option<DocumentWatch>,
 }
 
 impl DocumentPath {
@@ -241,6 +246,7 @@ impl DocumentPath {
         Self {
             requested,
             canonical,
+            watch: None,
         }
     }
 
@@ -251,12 +257,31 @@ impl DocumentPath {
                 .as_ref()
                 .is_some_and(|path| other.canonical.as_ref() == Some(path))
     }
+
+    fn watch_paths(&self) -> Vec<PathBuf> {
+        // Watch the directory entry as well as a symlink's resolved target, if different.
+        let mut paths: Vec<_> = self.canonical.iter().cloned().collect();
+        if let (Some(parent), Some(name)) = (self.requested.parent(), self.requested.file_name()) {
+            let directory = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(parent) = fs::canonicalize(directory) {
+                let entry = parent.join(name);
+                if !paths.contains(&entry) {
+                    paths.push(entry);
+                }
+            }
+        }
+        paths
+    }
 }
 
 struct ActiveDocument {
     path: DocumentPath,
     document: Document,
-    pending_text: Option<String>,
+    oversized: bool,
 }
 
 enum OpenPrompt {
@@ -386,6 +411,9 @@ impl OpenRequests {
 
         match result {
             Ok((path, text)) => {
+                if let Some(watch) = &path.watch {
+                    watch.activate();
+                }
                 let position = match &self.navigation {
                     Navigation::Direct => {
                         self.history.clear();
@@ -411,7 +439,7 @@ impl OpenRequests {
                         text,
                         position,
                     },
-                    pending_text: None,
+                    oversized: false,
                 });
                 self.error = None;
             }
@@ -427,12 +455,7 @@ impl OpenRequests {
         self.publish();
     }
 
-    fn watched_file(&self) -> Option<(u64, PathBuf)> {
-        let active = self.active_document.as_ref()?;
-        Some((active.document.id, active.path.requested.clone()))
-    }
-
-    fn refresh(&mut self, id: u64, text: Option<String>) {
+    fn refresh(&mut self, id: u64, result: &Result<String, ReadError>) {
         let Some(active) = self
             .active_document
             .as_mut()
@@ -440,19 +463,15 @@ impl OpenRequests {
         else {
             return;
         };
-        let Some(text) = text.filter(|text| *text != active.document.text) else {
-            active.pending_text = None;
-            return;
-        };
-
-        // Brief intermediate contents can appear while another program saves the file.
-        if active.pending_text.as_ref() == Some(&text) {
-            active.pending_text = None;
-            active.document.text = text;
-            self.publish();
-        } else {
-            active.pending_text = Some(text);
+        match result {
+            Ok(text) if active.oversized || *text != active.document.text => {
+                active.oversized = false;
+                active.document.text.clone_from(text);
+            }
+            Err(ReadError::TooLarge) if !active.oversized => active.oversized = true,
+            _ => return,
         }
+        self.publish();
     }
 
     fn view(&self) -> DocumentView {
@@ -462,6 +481,12 @@ impl OpenRequests {
                 .as_ref()
                 .map(|active| active.document.clone()),
             error: self.error.clone(),
+            refresh_warning: self.active_document.as_ref().and_then(|active| {
+                active.oversized.then(|| {
+                    "The file exceeds the 10 MiB size limit. The displayed version is out of date."
+                        .into()
+                })
+            }),
             dropped_file: match &self.prompt {
                 Some(OpenPrompt::DroppedFile(path)) => Some(filename(path)),
                 _ => None,
@@ -710,14 +735,17 @@ pub(crate) fn focus_window(window: &WebviewWindow) {
 fn load_into_destination(
     app: &AppHandle,
     request: &OpenRequest,
-    path: DocumentPath,
+    mut path: DocumentPath,
     source: Option<&NewWindowSource>,
 ) -> OpenOutcome {
     if let Err(outcome) = viewer_windows(app).destination_for(app, request, &path) {
         return outcome;
     }
 
-    let result = read_markdown(&path.requested);
+    if let Some(watcher) = app.state::<Option<DocumentWatcher>>().inner() {
+        path.watch = watcher.watch(path.watch_paths(), (request.label.clone(), request.id));
+    }
+    let result = read_markdown(&path.requested).map_err(|error| error.message(&path.requested));
     let mut viewers = viewer_windows(app);
     // Another request may have finished opening this file while it was being read.
     let requests = match viewers.destination_for(app, request, &path) {
@@ -745,11 +773,7 @@ fn open_in_new_window(app: &AppHandle, path: PathBuf, source: Option<NewWindowSo
             return;
         }
         // WebView2 window creation must run outside the Windows event callback.
-        let mut config = app.config().app.windows[0].clone();
-        config.label = request.label.clone();
-        let window =
-            WebviewWindowBuilder::from_config(&app, &config).and_then(WebviewWindowBuilder::build);
-        if let Ok(window) = window {
+        if let Ok(window) = build_viewer(&app, &request.label) {
             let build = viewer_windows(&app)
                 .windows
                 .get_mut(&request.label)
@@ -781,54 +805,124 @@ fn exit_if_no_windows(app: &AppHandle) {
     }
 }
 
-fn read_markdown(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path)
-        .map(|mut text| {
-            if text.starts_with('\u{feff}') {
-                text.drain(..'\u{feff}'.len_utf8());
-            }
-            text
-        })
-        .map_err(|error| {
-            let reason = match error.kind() {
+#[derive(Debug)]
+enum ReadError {
+    TooLarge,
+    Io(io::Error),
+}
+
+impl ReadError {
+    fn message(&self, path: &Path) -> String {
+        let reason = match self {
+            Self::TooLarge => "The file exceeds the 10 MiB size limit.",
+            Self::Io(error) => match error.kind() {
                 io::ErrorKind::NotFound => "The file was not found.",
                 io::ErrorKind::PermissionDenied => "Access was denied.",
                 io::ErrorKind::InvalidData => "The file is not valid UTF-8 text.",
                 _ => "Could not read the file.",
-            };
-            format!("{} – {reason}", path.display())
-        })
+            },
+        };
+        format!("{} – {reason}", path.display())
+    }
 }
 
-pub(crate) fn watch_documents(app: AppHandle) {
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            let watched: Vec<_> = viewer_windows(&app)
+fn read_markdown(path: &Path) -> Result<String, ReadError> {
+    let file = fs::File::open(path).map_err(ReadError::Io)?;
+    if file.metadata().map_err(ReadError::Io)?.len() > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    read_text(file)
+}
+
+fn read_text(reader: impl Read) -> Result<String, ReadError> {
+    let mut bytes = Vec::new();
+    // The extra byte detects growth beyond the limit after the metadata check.
+    reader
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ReadError::Io)?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    let mut text = String::from_utf8(bytes)
+        .map_err(|error| ReadError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
+pub(crate) fn watch_documents(app: &AppHandle) {
+    let handle = app.clone();
+    app.manage(
+        DocumentWatcher::start(move |(label, id)| {
+            let path = viewer_windows(&handle)
                 .windows
-                .iter()
-                .filter_map(|(label, requests)| {
-                    let (id, path) = requests.watched_file()?;
-                    Some((label.clone(), id, path))
-                })
-                .collect();
-            let mut contents = HashMap::new();
-            for (label, id, path) in watched {
-                let text = contents
-                    .entry(path)
-                    .or_insert_with_key(|path| read_markdown(path).ok());
-                if let Some(requests) = viewer_windows(&app).windows.get_mut(&label) {
-                    requests.refresh(id, text.clone());
+                .get(label)
+                .and_then(|requests| requests.active_document.as_ref())
+                .filter(|active| active.document.id == *id)
+                .map(|active| active.path.requested.clone());
+            if let Some(path) = path {
+                let result = read_markdown(&path);
+                if let Some(requests) = viewer_windows(&handle).windows.get_mut(label) {
+                    requests.refresh(*id, &result);
                 }
             }
-        }
-    });
+        })
+        .ok(),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn document_reads_accept_the_limit_and_stop_one_byte_past_it() {
+        #[derive(Default)]
+        struct GrowingFile(usize);
+
+        impl io::Read for GrowingFile {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                buffer.fill(b'x');
+                self.0 += buffer.len();
+                Ok(buffer.len())
+            }
+        }
+
+        let valid = vec![b'x'; 10 * 1024 * 1024];
+        assert_eq!(read_text(valid.as_slice()).unwrap().as_bytes(), valid);
+        let oversized = valid.into_iter().chain([b'x']).collect::<Vec<_>>();
+        assert!(matches!(
+            read_text(oversized.as_slice()),
+            Err(ReadError::TooLarge)
+        ));
+
+        let mut growing = GrowingFile::default();
+        assert!(matches!(read_text(&mut growing), Err(ReadError::TooLarge)));
+        assert_eq!(growing.0, 10 * 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn an_oversized_refresh_keeps_the_last_readable_document_until_the_next_valid_save() {
+        let mut requests = OpenRequests::default();
+        let id = requests.begin(Navigation::Direct);
+        requests.finish(
+            id,
+            Ok((DocumentPath::new("chapter.md"), "# Chapter".into())),
+        );
+
+        requests.refresh(id, &Err(ReadError::TooLarge));
+        let oversized = requests.view();
+        assert_eq!(oversized.document.unwrap().text, "# Chapter");
+        assert!(oversized.refresh_warning.unwrap().contains("10 MiB"));
+
+        requests.refresh(id, &Ok("# Chapter".into()));
+        let recovered = requests.view();
+        assert!(recovered.refresh_warning.is_none());
+        assert_eq!(recovered.document.unwrap().id, id);
+    }
 
     #[test]
     fn asks_for_a_drop_choice_only_when_a_document_is_open() {
@@ -863,7 +957,7 @@ mod tests {
     fn reads_only_one_markdown_file_from_a_drop() {
         let read_drop = |paths| {
             let path = dropped_markdown(paths)?;
-            let text = read_markdown(&path)?;
+            let text = read_markdown(&path).map_err(|error| error.message(&path))?;
             Ok::<_, String>((path, text))
         };
         let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1034,21 +1128,15 @@ mod tests {
         assert!(successful_open.error.is_none());
         assert!(updates.try_recv().is_err());
 
-        assert_eq!(
-            requests.watched_file(),
-            Some((newer, "Current.markdown".into()))
-        );
-        requests.refresh(baseline, Some("Late change".into()));
-        requests.refresh(newer, Some(String::new()));
+        requests.refresh(baseline, &Ok("Late change".into()));
+        requests.refresh(newer, &Ok(String::new()));
         assert!(updates.try_recv().is_err());
 
-        requests.refresh(newer, Some("Incomplete change".into()));
-        assert!(updates.try_recv().is_err());
-        requests.refresh(newer, Some("Saved change".into()));
-        assert!(updates.try_recv().is_err());
-        requests.refresh(newer, Some("Saved change".into()));
+        requests.refresh(newer, &Ok("Saved change".into()));
         let refreshed = updates.try_recv().unwrap().document.unwrap();
         assert_eq!(refreshed.id, newer);
         assert_eq!(refreshed.text, "Saved change");
+        requests.refresh(newer, &Ok("Saved change".into()));
+        assert!(updates.try_recv().is_err());
     }
 }

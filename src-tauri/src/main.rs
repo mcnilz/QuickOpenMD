@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod document_watcher;
 mod documents;
 mod file_associations;
+mod viewer_window;
 
 use documents::{
     MAIN_WINDOW, ViewerWindows, choose_markdown, focus_window, go_back, open_activation, open_drop,
@@ -47,7 +49,8 @@ fn main() {
             set_file_associations
         ])
         .setup(move |app| {
-            watch_documents(app.handle().clone());
+            watch_documents(app.handle());
+            viewer_window::build_viewer(app.handle(), MAIN_WINDOW)?;
             if let Some((request, path)) = startup {
                 read_document(app.handle(), request, path);
             }
@@ -56,6 +59,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Could not start QuickOpenMD")
         .run(|app, event| {
+            if matches!(event, RunEvent::Exit)
+                && let Some(watcher) = app
+                    .state::<Option<document_watcher::DocumentWatcher>>()
+                    .inner()
+            {
+                watcher.stop();
+            }
             if let RunEvent::ExitRequested {
                 code: None, api, ..
             } = event

@@ -25,6 +25,7 @@ The archive targets x86-64 Linux with glibc 2.39 or later. Install WebKitGTK 4.1
 ## Using the viewer
 
 - **Files and links.** Drop a file into an occupied window to choose **Replace**, **Open in New Window**, or **Cancel**. Click a relative Markdown link to follow it in the current window or middle-click it to open it in a new window. Press `Alt+←` or use the mouse Back button to go back. Opening a document that is already displayed focuses its window and preserves its reading position.
+- **File size.** QuickOpenMD opens Markdown files up to 10 MiB. If an open file grows past that limit, the viewer shows the last readable version with an out-of-date notice until the file fits again.
 - **Mermaid diagrams.** Hover over a diagram or focus its controls with the keyboard to zoom. **Fit to Width** restores automatic fitting. Supported diagrams offer ELK, Dagre, or Layered layouts, and flowcharts also offer **Compact ELK**. The layout and routing menus apply to the current view. Copying a diagram as Markdown preserves its original Mermaid code.
 - **File Explorer.** Choose **Register File Associations** from the right-click menu. QuickOpenMD appears under **Open with** and **Settings → Apps → Default apps** for both Markdown extensions. **Remove File Associations** removes its registration. Both commands apply to the current Windows account and work without administrator rights. Before moving the executable, close the viewer. Run it from its new location and register it again.
 

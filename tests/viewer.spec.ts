@@ -959,9 +959,23 @@ test("refreshes text and diagrams in place and resets the position on a new open
   expect(await position()).toBe(850);
 
   await page.evaluate((document) => {
+    window.dispatchEvent(new CustomEvent("test-refresh", {
+      detail: {
+        document,
+        error: null,
+        refreshWarning: "The file exceeds the 10 MiB size limit. The displayed version is out of date.",
+      },
+    }));
+  }, original);
+  await expect(page.getByRole("alert")).toHaveText(/10 MiB size limit.*out of date/);
+  await expect(page.getByRole("heading", { name: "Original text" })).toBeVisible();
+  expect(await position()).toBe(850);
+
+  await page.evaluate((document) => {
     window.dispatchEvent(new CustomEvent("test-refresh", { detail: { document, error: null } }));
   }, updated);
   await expect(page.getByRole("heading", { name: "Saved text" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByText("After", { exact: true })).toBeVisible();
   expect(await position()).toBe(850);
 

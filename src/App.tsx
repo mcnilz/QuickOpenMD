@@ -14,6 +14,7 @@ interface ReadingPosition {
 export interface DocumentView {
   document: { id: number; name: string; text: string; position?: ReadingPosition } | null;
   error: string | null;
+  refreshWarning?: string;
   droppedFile?: string;
 }
 
@@ -314,6 +315,7 @@ export function App() {
 
       <div>
         {error && <div className="read-error" role="alert">{error}</div>}
+        {view?.refreshWarning && <div className="read-error" role="alert">{view.refreshWarning}</div>}
         {copyError && <div className="read-error" role="alert">Could not copy the selection to the clipboard.</div>}
         {associationFeedback && (
           <div className={associationFeedback.error ? "read-error" : "association-status"}
