@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { parseArgs } from "node:util";
+import { findLocalCargoPackage } from "./cargo-lock.mjs";
 
 const cargoManifest = "src-tauri/Cargo.toml";
 const cargoLock = "src-tauri/Cargo.lock";
@@ -27,9 +28,7 @@ try {
   }
 
   // Metadata with --no-deps skips lockfile resolution. Read the local package's generated entry.
-  const lockEntries = readFileSync(cargoLock, "utf8").split(/^\[\[package\]\]\r?$/m).slice(1);
-  const lockedApp = lockEntries.find((entry) =>
-    entry.match(/^name = "([^"]+)"\r?$/m)?.[1] === name && !/^source = /m.test(entry));
+  const lockedApp = findLocalCargoPackage(readFileSync(cargoLock, "utf8"), name);
   const npmLock = JSON.parse(readFileSync("package-lock.json", "utf8"));
   const versions = [
     ["package.json", JSON.parse(readFileSync("package.json", "utf8")).version],

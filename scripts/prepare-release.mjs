@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findLocalCargoPackage } from "./cargo-lock.mjs";
 
 const reviewPath = "licenses/review.json";
 const staging = resolve(".release-prepare");
@@ -56,30 +57,26 @@ function versionEdits(originals, version) {
   if (packageTable < 0) throw new Error(`Could not find the package table in ${cargoManifest}.`);
   tables[packageTable] = replaceVersion(tables[packageTable], cargoVersionField, cargoManifest);
 
-  const entries = source(cargoLock).split(/(?=^\[\[package\]\]\r?$)/m);
-  const local = entries.findIndex((entry) =>
-    entry.match(/^name = "([^"]+)"\r?$/m)?.[1] === name && !/^source = /m.test(entry));
-  if (local < 0) throw new Error(`Could not find the QuickOpenMD package in ${cargoLock}.`);
-  entries[local] = replaceVersion(entries[local], cargoVersionField, cargoLock);
+  const lock = source(cargoLock);
+  const local = findLocalCargoPackage(lock, name);
+  if (!local) throw new Error(`Could not find the QuickOpenMD package in ${cargoLock}.`);
+  const updatedLock = lock.replace(local, () => replaceVersion(local, cargoVersionField, cargoLock));
 
   return new Map([
     ["package.json", replaceVersion(source("package.json"), versionField, "package.json")],
     [npmLock, replaceVersion(replaceVersion(source(npmLock), versionField, npmLock), npmRootVersionField, npmLock)],
     [cargoManifest, tables.join("")],
-    [cargoLock, entries.join("")],
+    [cargoLock, updatedLock],
     [tauriConfig, replaceVersion(source(tauriConfig), versionField, tauriConfig)],
   ].filter(([path, text]) => text !== source(path)));
 }
 
-function install(candidate, originals, changedPaths) {
-  const backups = new Map();
-  for (const [path, contents] of originals) {
-    if (!readFileSync(path).equals(contents)) throw new Error(`${path} changed during release preparation. Retry the command.`);
-  }
+function install(candidate, changedPaths) {
+  const backups = join(staging, "originals");
   for (const path of changedPaths) {
-    const backup = join(staging, `original-${backups.size}`);
+    const backup = join(backups, path);
+    mkdirSync(dirname(backup), { recursive: true });
     copyFileSync(path, backup);
-    backups.set(path, backup);
   }
 
   const installed = [];
@@ -91,14 +88,20 @@ function install(candidate, originals, changedPaths) {
   } catch (error) {
     const failures = [];
     for (const path of installed.reverse()) {
+      const backup = join(backups, path);
       try {
-        renameSync(backups.get(path), path);
-      } catch (restoreError) {
-        failures.push(restoreError.message);
+        renameSync(backup, path);
+      } catch {
+        // A Windows file handle can block replacement while allowing writes.
+        try {
+          copyFileSync(backup, path);
+        } catch (restoreError) {
+          failures.push(restoreError.message);
+        }
       }
     }
     if (failures.length) {
-      throw new AggregateError(failures, `${error.message} Could not restore all files. Backups are in ${staging}. ${failures.join(" ")}`);
+      throw new AggregateError(failures, `${error.message} Could not restore all files. Backups are in ${backups}. ${failures.join(" ")}`);
     }
     throw error;
   }
@@ -133,7 +136,10 @@ function prepare(tag, version) {
 
   check("check-versions", candidate, tag);
   check("check-licenses", candidate);
-  if (changes.size) install(candidate, originals, [...changes.keys(), reviewPath]);
+  for (const [path, contents] of originals) {
+    if (!readFileSync(path).equals(contents)) throw new Error(`${path} changed during release preparation. Retry the command.`);
+  }
+  if (changes.size) install(candidate, [...changes.keys(), reviewPath]);
 }
 
 try {
@@ -153,7 +159,13 @@ try {
     throw error;
   } finally {
     // The staging directory is the fixed child of cwd created by this invocation.
-    if (!keepBackups) rmSync(staging, { recursive: true, force: true });
+    if (!keepBackups) {
+      try {
+        rmSync(staging, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error) {
+        console.warn(`Could not remove ${staging}. Remove it before preparing another release. ${error.message}`);
+      }
+    }
   }
   console.log(`Prepared ${version}. Version check passed. License check passed.`);
 } catch (error) {
