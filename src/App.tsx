@@ -87,13 +87,16 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
+  const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
   const [associationFeedback, setAssociationFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const reader = useRef<HTMLElement>(null);
   const contextMenu = useRef<HTMLDivElement>(null);
   const copyButton = useRef<HTMLButtonElement>(null);
+  const browserButton = useRef<HTMLButtonElement>(null);
   const contextSelection = useRef<{ document: DocumentView["document"]; markdown: string } | null>(null);
+  const contextWebLink = useRef<{ document: DocumentView["document"]; url: string } | null>(null);
   const dropDialog = useRef<HTMLDialogElement>(null);
   const licensesDialog = useRef<HTMLDialogElement>(null);
   const cancelDrop = useRef<HTMLButtonElement>(null);
@@ -108,6 +111,9 @@ export function App() {
         readingPosition.current = next.document?.position ?? null;
       } else if (previous?.text !== next.document?.text) {
         readingPosition.current ??= { scrollTop: reader.current?.scrollTop ?? 0 };
+      }
+      if (previous?.id !== next.document?.id || previous?.text !== next.document?.text) {
+        setLinkPreview(undefined);
       }
       latestDocument.current = next.document;
       setView(next);
@@ -182,15 +188,34 @@ export function App() {
     event.preventDefault();
     const menu = contextMenu.current;
     const copy = copyButton.current;
-    if (!menu || !copy || hasOpenDialog()) return;
+    const browser = browserButton.current;
+    if (!menu || !copy || !browser || hasOpenDialog()) return;
 
     const markdown = readSelectedMarkdown();
     contextSelection.current = markdown ? { document: latestDocument.current, markdown } : null;
     copy.hidden = !markdown;
+    const url = event.target instanceof Element
+      ? event.target.closest<HTMLElement>("[data-external-url]")?.dataset.externalUrl
+      : undefined;
+    contextWebLink.current = url ? { document: latestDocument.current, url } : null;
+    browser.hidden = !url;
     menu.showPopover();
     menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - menu.offsetWidth))}px`;
     menu.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - menu.offsetHeight))}px`;
     menu.querySelector<HTMLButtonElement>("button:not([hidden])")?.focus({ preventScroll: true });
+  }
+
+  async function openInBrowser() {
+    const link = contextWebLink.current;
+    contextMenu.current?.hidePopover();
+    if (!link || link.document !== latestDocument.current) return;
+
+    setConnectionError(null);
+    try {
+      await invoke("open_external_url", { url: link.url });
+    } catch {
+      setConnectionError("Could not open the link in the external browser.");
+    }
   }
 
   async function copyFromMenu() {
@@ -301,6 +326,9 @@ export function App() {
         <button ref={copyButton} type="button" hidden onClick={() => void copyFromMenu()} aria-keyshortcuts="Control+C Control+Insert">
           Copy <kbd aria-hidden="true">Ctrl+C</kbd>
         </button>
+        <button ref={browserButton} type="button" hidden onClick={() => void openInBrowser()}>
+          Open in External Browser
+        </button>
         <button type="button" onClick={chooseFile} aria-keyshortcuts="Control+O">
           Open File <kbd aria-hidden="true">Ctrl+O</kbd>
         </button>
@@ -325,7 +353,13 @@ export function App() {
         )}
       </div>
 
-      <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}>
+      <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
+        onPointerOver={(event) => {
+          if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
+          const link = event.target.closest<HTMLElement>("[data-link-preview], [data-external-url]");
+          setLinkPreview(link?.dataset.linkPreview ?? link?.dataset.externalUrl);
+        }}
+        onPointerLeave={() => setLinkPreview(undefined)}>
         {text !== undefined ? (
           <MarkdownDocument key={documentId} text={text} reader={reader} openLink={openLink} />
         ) : (
@@ -336,6 +370,7 @@ export function App() {
           </div>
         )}
       </main>
+      {linkPreview && <div className="link-preview" role="status" aria-label="Link destination">{linkPreview}</div>}
 
       <dialog
         ref={dropDialog}

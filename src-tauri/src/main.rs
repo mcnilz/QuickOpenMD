@@ -2,6 +2,7 @@
 
 mod document_watcher;
 mod documents;
+mod external_browser;
 mod file_associations;
 mod mermaid_renderer;
 mod viewer_window;
@@ -54,6 +55,7 @@ fn main() {
             subscribe_to_documents,
             choose_markdown,
             open_markdown_link,
+            external_browser::open_external_url,
             go_back,
             resolve_drop,
             set_file_associations,

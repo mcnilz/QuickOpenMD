@@ -74,6 +74,8 @@ async function serveViewer(
                 publish(target);
               }
               else throw new Error("Unexpected link activation");
+            } else if (command === "open_external_url") {
+              return window.recordExternalUrl(args.url);
             } else if (command === "go_back") {
               const previous = navigation.back?.shift();
               if (previous?.document) {
@@ -368,6 +370,74 @@ test("falls back to Markdown for invalid or unclosed frontmatter and keeps separ
   await expect(page.getByRole("heading", { name: "Ordinary Markdown" })).toBeVisible();
   await expect(separators).toHaveCount(2);
   await expect(metadata).toHaveCount(0);
+});
+
+test("previews Markdown and web link destinations at the bottom of the viewer on hover", async ({ page }) => {
+  const url = "https://example.com/guide?topic=markdown#links";
+  const document = {
+    id: 1,
+    name: "Source.md",
+    text: `# Source\n\n[Notes](notes.md) · [Guide](docs/Start%20here.markdown) · [**Web guide**](${url})`,
+  };
+  const externalRequests = await serveViewer(page, [{ document, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const preview = page.getByRole("status", { name: "Link destination" });
+  await page.getByRole("link", { name: "Notes" }).hover();
+  await expect(preview).toHaveText("notes.md");
+  await page.getByRole("link", { name: "Guide" }).hover();
+  await expect(preview).toHaveText("docs/Start here.markdown");
+  await page.getByText("Web guide", { exact: true }).hover();
+  await expect(preview).toHaveText(url);
+  const previewBottom = await preview.evaluate((element) => element.getBoundingClientRect().bottom);
+  expect(previewBottom).toBe(page.viewportSize()?.height);
+  await page.getByRole("heading", { name: "Source" }).hover();
+  await expect(preview).toBeHidden();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(externalRequests).toEqual([]);
+});
+
+test("opens only valid HTTP and HTTPS destinations through the browser context action", async ({ page }) => {
+  const https = "https://example.com/guide?topic=markdown#links";
+  const http = "http://example.test:8080/guide";
+  const document = {
+    id: 1,
+    name: "Source.md",
+    text: [
+      "# Source",
+      `[**Secure guide**](${https})`,
+      `[Plain guide](${http})`,
+      "[Malformed](https:///example.com) · [Invalid host](http://[bad) · [Email](mailto:reader@example.com)",
+      "[Protocol-relative](//example.com/guide) · [Local](notes.md) · [Script](javascript:void%200)",
+    ].join("\n\n"),
+  };
+  const openedUrls: string[] = [];
+  await page.exposeFunction("recordExternalUrl", (url: string) => { openedUrls.push(url); });
+  const externalRequests = await serveViewer(page, [{ document, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const action = page.getByRole("button", { name: "Open in External Browser" });
+  await page.getByText("Secure guide", { exact: true }).click({ button: "right" });
+  await expect(action).toBeVisible();
+  expect(openedUrls).toEqual([]);
+  await action.click();
+  await expect.poll(() => openedUrls).toEqual([https]);
+
+  await page.getByText("Plain guide", { exact: true }).click({ button: "right" });
+  await action.click();
+  await expect.poll(() => openedUrls).toEqual([https, http]);
+
+  for (const label of ["Malformed", "Invalid host", "Email", "Protocol-relative", "Local", "Script"]) {
+    await page.getByText(label, { exact: true }).click({ button: "right" });
+    await expect(page.getByRole("button", { name: "Open File" })).toBeVisible();
+    await expect(action).toBeHidden();
+    await page.keyboard.press("Escape");
+  }
+  await expect(page.getByRole("heading", { name: "Source" })).toBeVisible();
+  await expect(page).toHaveURL("https://viewer.test/");
+  expect(externalRequests).toEqual([]);
 });
 
 test("opens relative Markdown links in the reader by click or keyboard", async ({ page }) => {

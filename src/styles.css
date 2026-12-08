@@ -48,6 +48,22 @@ body { margin: 0; }
 .context-menu button:hover { background: #eff2e9; }
 .context-menu button:focus-visible { outline-offset: -2px; }
 
+.link-preview {
+  position: fixed;
+  inset: auto auto 0 0;
+  z-index: 2;
+  max-inline-size: 100%;
+  padding: .3rem .6rem;
+  border: 1px solid var(--border);
+  border-radius: 0 .35rem 0 0;
+  background: #eff3ea;
+  color: var(--ink);
+  font: .8rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
 .drop-dialog, .licenses-dialog {
   max-inline-size: min(30rem, calc(100% - 2rem));
   padding: 1.25rem;

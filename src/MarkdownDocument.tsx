@@ -16,6 +16,15 @@ function relativeMarkdownPath(href: string): string | undefined {
   }
 }
 
+function externalWebUrl(href: string): string | undefined {
+  if (!/^https?:\/\/[^/?#]/i.test(href) || /[\s\u0000-\u001f\u007f\\]/.test(href)) return;
+  try {
+    if (new URL(href).hostname) return href;
+  } catch {
+    // Omit malformed web destinations.
+  }
+}
+
 export type LinkDestination = "currentWindow" | "newWindow";
 type OpenLink = (path: string, destination: LinkDestination) => void;
 
@@ -28,6 +37,7 @@ function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: Ope
           <a
             className="document-link"
             href={href}
+            data-link-preview={path}
             onClick={(event) => {
               event.preventDefault();
               openLink(path, "currentWindow");
@@ -47,7 +57,13 @@ function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: Ope
           </a>
         );
       }
-      return <span className="document-link" title={href} data-markdown-href={href}>{children}</span>;
+      const externalUrl = href && externalWebUrl(href);
+      return (
+        <span className="document-link" title={externalUrl ? undefined : href}
+          data-markdown-href={href} data-external-url={externalUrl || undefined}>
+          {children}
+        </span>
+      );
     },
     img({ alt }) {
       return alt ? <span className="image-description">{alt}</span> : null;
