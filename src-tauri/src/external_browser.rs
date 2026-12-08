@@ -75,3 +75,34 @@ async fn launch_in_browser(_window: WebviewWindow, url: Url) -> Result<(), Strin
     .await
     .map_err(|error| error.to_string())?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::web_url;
+
+    #[test]
+    fn only_absolute_http_and_https_urls_reach_the_browser_launcher() {
+        for value in [
+            "http://example.test:8080/guide",
+            "https://example.test/guide?topic=markdown#links",
+        ] {
+            assert_eq!(web_url(value).unwrap().as_str(), value);
+        }
+
+        for value in [
+            "https://",
+            "https:///example.test",
+            "https:example.test/path://other",
+            "http://[bad",
+            "https://exa\nmple.test",
+            "https://example.test\\guide",
+            "mailto:reader@example.test",
+            "file:///C:/example.md",
+            "javascript:void(0)",
+            "//example.test/guide",
+            "notes.md",
+        ] {
+            assert!(web_url(value).is_none(), "{value:?}");
+        }
+    }
+}

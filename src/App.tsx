@@ -20,6 +20,13 @@ export interface DocumentView {
 
 export type DropChoice = "replace" | "newWindow" | "cancel";
 type FileAssociationAction = "register" | "remove";
+const linkWithPreview = ":is([data-link-preview], [data-external-url])";
+
+function readLinkPreview(target: EventTarget | null | undefined): string | undefined {
+  if (!(target instanceof Element)) return;
+  const link = target.closest<HTMLElement>(linkWithPreview);
+  return link?.dataset.linkPreview ?? link?.dataset.externalUrl;
+}
 
 function captureReadingPosition(reader: HTMLElement | null): ReadingPosition {
   const scrollTop = reader?.scrollTop ?? 0;
@@ -96,7 +103,7 @@ export function App() {
   const copyButton = useRef<HTMLButtonElement>(null);
   const browserButton = useRef<HTMLButtonElement>(null);
   const contextSelection = useRef<{ document: DocumentView["document"]; markdown: string } | null>(null);
-  const contextWebLink = useRef<{ document: DocumentView["document"]; url: string } | null>(null);
+  const contextWebLink = useRef<{ documentId: number | undefined; url: string } | null>(null);
   const dropDialog = useRef<HTMLDialogElement>(null);
   const licensesDialog = useRef<HTMLDialogElement>(null);
   const cancelDrop = useRef<HTMLButtonElement>(null);
@@ -108,12 +115,10 @@ export function App() {
     const channel = new Channel<DocumentView>((next) => {
       const previous = latestDocument.current;
       if (previous?.id !== next.document?.id) {
+        contextMenu.current?.hidePopover();
         readingPosition.current = next.document?.position ?? null;
       } else if (previous?.text !== next.document?.text) {
         readingPosition.current ??= { scrollTop: reader.current?.scrollTop ?? 0 };
-      }
-      if (previous?.id !== next.document?.id || previous?.text !== next.document?.text) {
-        setLinkPreview(undefined);
       }
       latestDocument.current = next.document;
       setView(next);
@@ -197,7 +202,7 @@ export function App() {
     const url = event.target instanceof Element
       ? event.target.closest<HTMLElement>("[data-external-url]")?.dataset.externalUrl
       : undefined;
-    contextWebLink.current = url ? { document: latestDocument.current, url } : null;
+    contextWebLink.current = url ? { documentId: latestDocument.current?.id, url } : null;
     browser.hidden = !url;
     menu.showPopover();
     menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - menu.offsetWidth))}px`;
@@ -208,7 +213,7 @@ export function App() {
   async function openInBrowser() {
     const link = contextWebLink.current;
     contextMenu.current?.hidePopover();
-    if (!link || link.document !== latestDocument.current) return;
+    if (!link || link.documentId !== latestDocument.current?.id) return;
 
     setConnectionError(null);
     try {
@@ -314,6 +319,11 @@ export function App() {
     }
   }, [documentId, text]);
 
+  useLayoutEffect(() => {
+    const hoveredLink = reader.current?.querySelector(`${linkWithPreview}:hover`);
+    setLinkPreview((preview) => preview && readLinkPreview(hoveredLink));
+  }, [documentId, text]);
+
   useEffect(() => {
     if (filename) {
       void getCurrentWindow().setTitle(filename).catch((error: unknown) => console.error(error));
@@ -355,9 +365,7 @@ export function App() {
 
       <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
         onPointerOver={(event) => {
-          if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
-          const link = event.target.closest<HTMLElement>("[data-link-preview], [data-external-url]");
-          setLinkPreview(link?.dataset.linkPreview ?? link?.dataset.externalUrl);
+          if (event.pointerType !== "touch") setLinkPreview(readLinkPreview(event.target));
         }}
         onPointerLeave={() => setLinkPreview(undefined)}>
         {text !== undefined ? (
@@ -370,7 +378,9 @@ export function App() {
           </div>
         )}
       </main>
-      {linkPreview && <div className="link-preview" role="status" aria-label="Link destination">{linkPreview}</div>}
+      {linkPreview && (
+        <div className="link-preview" role="status" aria-label="Link destination" tabIndex={0}>{linkPreview}</div>
+      )}
 
       <dialog
         ref={dropDialog}

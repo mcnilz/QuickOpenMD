@@ -390,12 +390,33 @@ test("previews Markdown and web link destinations at the bottom of the viewer on
   await expect(preview).toHaveText("docs/Start here.markdown");
   await page.getByText("Web guide", { exact: true }).hover();
   await expect(preview).toHaveText(url);
+  await page.evaluate((updated) => {
+    window.dispatchEvent(new CustomEvent("test-refresh", { detail: { document: updated, error: null } }));
+  }, { ...document, text: `${document.text}\n\nNew paragraph` });
+  await expect(page.getByText("New paragraph", { exact: true })).toBeVisible();
+  await expect(preview).toHaveText(url);
   const previewBottom = await preview.evaluate((element) => element.getBoundingClientRect().bottom);
   expect(previewBottom).toBe(page.viewportSize()?.height);
   await page.getByRole("heading", { name: "Source" }).hover();
   await expect(preview).toBeHidden();
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(externalRequests).toEqual([]);
+});
+
+test("keeps a long web destination preview within a small viewer window", async ({ page }) => {
+  await page.setViewportSize({ width: 380, height: 420 });
+  const url = `https://example.test/guide?query=${"x".repeat(2000)}#links`;
+  const document = { id: 1, name: "Source.md", text: `[Guide](${url})` };
+  await serveViewer(page, [{ document, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await page.getByText("Guide", { exact: true }).hover();
+
+  const preview = page.getByRole("status", { name: "Link destination" });
+  await expect(preview).toHaveText(url);
+  expect((await preview.boundingBox())!.y).toBeGreaterThan(0);
+  await preview.press("End");
+  await expect.poll(() => preview.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
 test("opens only valid HTTP and HTTPS destinations through the browser context action", async ({ page }) => {
@@ -421,6 +442,10 @@ test("opens only valid HTTP and HTTPS destinations through the browser context a
   const action = page.getByRole("button", { name: "Open in External Browser" });
   await page.getByText("Secure guide", { exact: true }).click({ button: "right" });
   await expect(action).toBeVisible();
+  await page.evaluate((updated) => {
+    window.dispatchEvent(new CustomEvent("test-refresh", { detail: { document: updated, error: null } }));
+  }, { ...document, text: document.text.replace("# Source", "# Updated source") });
+  await expect(page.getByRole("heading", { name: "Updated source" })).toBeVisible();
   expect(openedUrls).toEqual([]);
   await action.click();
   await expect.poll(() => openedUrls).toEqual([https]);
@@ -435,7 +460,7 @@ test("opens only valid HTTP and HTTPS destinations through the browser context a
     await expect(action).toBeHidden();
     await page.keyboard.press("Escape");
   }
-  await expect(page.getByRole("heading", { name: "Source" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Updated source" })).toBeVisible();
   await expect(page).toHaveURL("https://viewer.test/");
   expect(externalRequests).toEqual([]);
 });
