@@ -1,4 +1,5 @@
 use crate::document_watcher::{DocumentWatch, DocumentWatcher};
+use crate::project_sidebar::{ProjectFile, ProjectLocation, ProjectScanEvent, scan_project};
 use crate::viewer_window::build_viewer;
 use serde::Serialize;
 use std::{
@@ -6,7 +7,10 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tauri::{AppHandle, Manager, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -14,6 +18,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 pub(crate) const MAIN_WINDOW: &str = "main";
 const MAX_DOCUMENT_MIB: u64 = 10;
 const MAX_DOCUMENT_BYTES: u64 = MAX_DOCUMENT_MIB * 1024 * 1024;
+const PROJECT_FILE_UNAVAILABLE: &str = "The project file is no longer available.";
 
 pub(crate) struct OpenRequest {
     label: String,
@@ -180,6 +185,8 @@ struct Document {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<ReadingPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectLocation>,
 }
 
 #[derive(Clone, serde::Deserialize, Serialize)]
@@ -207,7 +214,7 @@ fn dropped_markdown(paths: Vec<PathBuf>) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn is_markdown(path: &Path) -> bool {
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -237,15 +244,18 @@ pub(crate) struct DocumentView {
 struct DocumentPath {
     requested: PathBuf,
     canonical: Option<PathBuf>,
+    project: Option<ProjectLocation>,
 }
 
 impl DocumentPath {
     fn new(requested: impl Into<PathBuf>) -> Self {
         let requested = requested.into();
         let canonical = fs::canonicalize(&requested).ok();
+        let project = ProjectLocation::find(&requested).ok().flatten();
         Self {
             requested,
             canonical,
+            project,
         }
     }
 
@@ -299,9 +309,22 @@ struct OpenRequests {
     history: Vec<HistoryEntry>,
     prompt: Option<OpenPrompt>,
     active_document: Option<ActiveDocument>,
+    project_paths: HashMap<String, ProjectFile>,
+    project_scan: Option<ProjectScan>,
     error: Option<String>,
     subscriber: Option<Channel<DocumentView>>,
     window_build: WindowBuild,
+}
+
+struct ProjectScan {
+    channel_id: u32,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ProjectScan {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl OpenRequests {
@@ -339,17 +362,21 @@ impl OpenRequests {
         self.latest
     }
 
-    fn current_window(&mut self, label: &str, navigation: Navigation) -> OpenDestination {
-        OpenDestination::Current(OpenRequest {
+    fn current_request(&mut self, label: &str, navigation: Navigation) -> OpenRequest {
+        OpenRequest {
             label: label.into(),
             id: self.begin(navigation),
-        })
+        }
     }
 
     fn active_document_id(&self) -> Option<u64> {
         self.active_document
             .as_ref()
             .map(|active| active.document.id)
+    }
+
+    fn active_project(&self) -> Option<&ProjectLocation> {
+        self.active_document.as_ref()?.path.project.as_ref()
     }
 
     fn new_window_source(&self, label: &str) -> NewWindowSource {
@@ -414,6 +441,13 @@ impl OpenRequests {
                     Navigation::Back => self.history.pop().map(|entry| entry.position),
                 };
                 let name = filename(&path.requested);
+                let project = path.project.clone();
+                if self.active_project().map(|project| &project.id)
+                    != project.as_ref().map(|project| &project.id)
+                {
+                    self.project_scan = None;
+                    self.project_paths.clear();
+                }
                 let active = self.active_document.insert(ActiveDocument {
                     path,
                     document: Document {
@@ -421,6 +455,7 @@ impl OpenRequests {
                         name,
                         text,
                         position,
+                        project,
                     },
                     oversized: false,
                     watch,
@@ -601,14 +636,132 @@ pub(crate) fn open_markdown_link(
             .unwrap_or_else(|| Path::new(""));
         let path = directory.join(relative_path);
         let destination = match target {
-            LinkTarget::CurrentWindow { position } => {
-                requests.current_window(label, Navigation::FollowLink(position))
-            }
+            LinkTarget::CurrentWindow { position } => OpenDestination::Current(
+                requests.current_request(label, Navigation::FollowLink(position)),
+            ),
             LinkTarget::NewWindow => OpenDestination::NewWindow(requests.new_window_source(label)),
         };
         (destination, path)
     };
     destination.open(app, target);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn browse_project(
+    window: WebviewWindow,
+    project_id: String,
+    channel: Channel<ProjectScanEvent>,
+) -> bool {
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let root = {
+        let mut viewers = viewer_windows(&app);
+        let Some(requests) = viewers.windows.get_mut(&label) else {
+            return false;
+        };
+        let Some(project) = requests
+            .active_project()
+            .filter(|project| project.id == project_id)
+        else {
+            return false;
+        };
+        let root = project.root.clone();
+        requests.project_scan = Some(ProjectScan {
+            channel_id: channel.id(),
+            cancelled: Arc::clone(&cancelled),
+        });
+        requests.project_paths.clear();
+        root
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if cancelled.load(Ordering::Relaxed)
+            || channel.send(ProjectScanEvent::started(&root)).is_err()
+        {
+            return;
+        }
+        let result = scan_project(&root, &cancelled, |batch| {
+            {
+                let mut viewers = viewer_windows(&app);
+                let Some(requests) = viewers.windows.get_mut(&label) else {
+                    return false;
+                };
+                if !requests
+                    .project_scan
+                    .as_ref()
+                    .is_some_and(|scan| Arc::ptr_eq(&scan.cancelled, &cancelled))
+                {
+                    return false;
+                }
+                requests.project_paths.extend(batch.paths);
+            }
+            channel
+                .send(ProjectScanEvent::Found {
+                    groups: batch.groups,
+                })
+                .is_ok()
+        });
+        if !cancelled.load(Ordering::Relaxed) {
+            let _ = channel.send(if result.is_ok() {
+                ProjectScanEvent::Finished
+            } else {
+                ProjectScanEvent::Failed
+            });
+        }
+    });
+    true
+}
+
+#[tauri::command]
+pub(crate) fn stop_project_scan(window: WebviewWindow, channel_id: u32) {
+    let mut viewers = viewer_windows(window.app_handle());
+    if let Some(requests) = viewers.windows.get_mut(window.label())
+        && requests
+            .project_scan
+            .as_ref()
+            .is_some_and(|scan| scan.channel_id == channel_id)
+    {
+        requests.project_scan = None;
+        requests.project_paths.clear();
+    }
+}
+
+#[tauri::command]
+pub(crate) fn open_project_file(
+    window: WebviewWindow,
+    document_id: u64,
+    file_id: String,
+    position: ReadingPosition,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    let label = window.label();
+    let (request, file) = {
+        let mut viewers = viewer_windows(&app);
+        let Some(requests) = viewers.windows.get_mut(label) else {
+            return Ok(());
+        };
+        if requests.navigation_source(document_id).is_none() {
+            return Ok(());
+        }
+        let file = requests
+            .project_paths
+            .get(&file_id)
+            .cloned()
+            .ok_or(PROJECT_FILE_UNAVAILABLE)?;
+        let request = requests.current_request(label, Navigation::FollowLink(position));
+        (request, file)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = DocumentPath::new(file.requested);
+        // A file or its enclosing directory may have been replaced by a link since the scan.
+        if path.canonical.as_ref() == Some(&file.canonical) && file.canonical.is_file() {
+            load_into_destination(&app, &request, path, None).focus_existing();
+        } else if let Some(requests) = viewer_windows(&app).pending_request(&request) {
+            requests.finish(request.id, Err(PROJECT_FILE_UNAVAILABLE.into()), None);
+        }
+    });
     Ok(())
 }
 
@@ -698,7 +851,9 @@ pub(crate) fn resolve_drop(window: WebviewWindow, choice: DropChoice) {
         let path = path.clone();
         requests.prompt = None;
         let destination = match choice {
-            DropChoice::Replace => Some(requests.current_window(label, Navigation::Direct)),
+            DropChoice::Replace => Some(OpenDestination::Current(
+                requests.current_request(label, Navigation::Direct),
+            )),
             DropChoice::NewWindow => Some(OpenDestination::NewWindow(
                 requests.new_window_source(label),
             )),

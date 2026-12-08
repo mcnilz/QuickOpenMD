@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
 import type { DocumentView, DropChoice } from "../src/App";
 import type { DiagramRequest, DiagramReply } from "../src/mermaidRenderTypes";
+import type { ProjectFolderFiles } from "../src/ProjectSidebar";
 import { serveMermaidRenderer } from "./serve-mermaid-renderer";
 
 async function serveViewer(
@@ -14,6 +15,9 @@ async function serveViewer(
     links?: Record<string, DocumentView | "newWindow">;
     back?: DocumentView[];
     drops?: { choice: DropChoice; view: DocumentView }[];
+    projects?: Record<string, { root: string; name: string; batches: ProjectFolderFiles[][] }>;
+    projectFiles?: Record<string, DocumentView>;
+    trackProjectScans?: boolean;
   } = {},
   canSetFileAssociations = true,
   renderOverride?: (request: DiagramRequest) => Promise<DiagramReply>,
@@ -74,6 +78,25 @@ async function serveViewer(
                 publish(target);
               }
               else throw new Error("Unexpected link activation");
+            } else if (command === "browse_project") {
+              const project = navigation.projects?.[args.projectId];
+              if (!project) return false;
+              args.channel.onmessage({ kind: "started", root: project.root, name: project.name });
+              void (async () => {
+                for (const [index, groups] of project.batches.entries()) {
+                  if (navigation.trackProjectScans) await window.waitForProject(args.projectId, index);
+                  args.channel.onmessage({ kind: "found", groups });
+                }
+                args.channel.onmessage({ kind: "finished" });
+              })();
+              return true;
+            } else if (command === "stop_project_scan") {
+              return window.recordStoppedScan?.(args.channelId);
+            } else if (command === "open_project_file") {
+              const target = navigation.projectFiles?.[args.fileId];
+              if (!target) throw new Error("Unexpected project file activation");
+              readingPositions.push(args.position);
+              publish(target);
             } else if (command === "open_external_url") {
               return window.recordExternalUrl(args.url);
             } else if (command === "go_back") {
@@ -141,6 +164,108 @@ async function selectContextMenuAction(page: Page, name = "Open File") {
   await page.getByRole("main").click({ button: "right", position: { x: 20, y: 20 } });
   await page.getByRole("button", { name }).click();
 }
+
+test("keeps the tree open within a project and reloads it when the project changes", async ({ page }) => {
+  const scans: string[] = [];
+  await page.exposeFunction("waitForProject", (projectId: string) => { scans.push(projectId); });
+  const index = { document: { id: 1, name: "index.md", text: "# Project index", project: { id: "manual", currentFileId: "index" } }, error: null };
+  const guide = { document: { id: 2, name: "Guide.MARKDOWN", text: "# User guide", project: { id: "manual", currentFileId: "guide" } }, error: null };
+  const outside = { document: { id: 3, name: "outside.md", text: "# Outside Git", project: { id: "standalone", currentFileId: "outside-file" } }, error: null };
+  const other = { document: { id: 4, name: "other.md", text: "# Another project", project: { id: "other", currentFileId: "other-file" } }, error: null };
+  await serveViewer(page, [index, other, outside], [], {
+    trackProjectScans: true,
+    projects: {
+      manual: { root: "/manual", name: "manual", batches: [[{
+        folders: [{ name: "section", id: "section" }, { name: "docs", id: "docs" }],
+        files: [{ name: "Guide.MARKDOWN", id: "guide" }],
+      }]] },
+      other: { root: "/other", name: "other", batches: [[{ folders: [], files: [{ name: "other.md", id: "other-file" }] }]] },
+      standalone: { root: "/standalone", name: "standalone", batches: [[{ folders: [], files: [{ name: "outside.md", id: "outside-file" }] }]] },
+    },
+    projectFiles: { guide },
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
+
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  await expect(sidebar).toBeHidden();
+  await selectContextMenuAction(page, "Show Project Sidebar");
+  const closeSidebar = sidebar.getByRole("button", { name: "Hide Project Sidebar" });
+  await expect(sidebar).toContainText("manual");
+
+  const section = sidebar.getByText("section", { exact: true });
+  const folder = sidebar.getByText("docs", { exact: true });
+  await expect(folder).toBeHidden();
+  await section.click();
+  await expect(folder).toBeVisible();
+  const file = sidebar.getByRole("button", { name: "Guide.MARKDOWN" });
+  await expect(file).toBeHidden();
+  await folder.click();
+  await expect(file).toBeVisible();
+  await folder.click();
+  await expect(file).toBeHidden();
+  await folder.click();
+  await file.click();
+  await expect(page.getByRole("heading", { name: "User guide" })).toBeVisible();
+  await expect(file).toHaveAttribute("aria-current", "page");
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Another project" })).toBeVisible();
+  await expect(sidebar.getByRole("button", { name: "other.md" })).toHaveAttribute("aria-current", "page");
+  await expect(folder).toHaveCount(0);
+
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("heading", { name: "Outside Git" })).toBeVisible();
+  await expect(sidebar.getByRole("button", { name: "outside.md" })).toHaveAttribute("aria-current", "page");
+  await expect(sidebar.getByRole("button", { name: "other.md" })).toHaveCount(0);
+  await closeSidebar.click();
+  await expect(sidebar).toBeHidden();
+  expect(scans).toEqual(["manual", "other", "standalone"]);
+});
+
+test("shows files while the background scan is running and stops the scan when hidden", async ({ page }) => {
+  let releaseNestedFiles!: () => void;
+  let releaseLastFiles!: () => void;
+  const nestedFiles = new Promise<void>((resolve) => { releaseNestedFiles = resolve; });
+  const lastFiles = new Promise<void>((resolve) => { releaseLastFiles = resolve; });
+  const stopped: number[] = [];
+  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => [undefined, nestedFiles, lastFiles][index]);
+  await page.exposeFunction("recordStoppedScan", (id: number) => { stopped.push(id); });
+  const index = { document: { id: 1, name: "index.md", text: "# Index", project: { id: "repo", currentFileId: "index" } }, error: null };
+  const guide = { document: { id: 2, name: "Guide.md", text: "# Package guide", project: { id: "repo", currentFileId: "guide" } }, error: null };
+  await serveViewer(page, [index], [], {
+    trackProjectScans: true,
+    projects: { repo: { root: "/repo", name: "repo", batches: [
+      [{ folders: [], files: [{ name: "index.md", id: "index" }] }],
+      [{ folders: [{ name: "node_modules", id: "modules" }, { name: "package", id: "package" }], files: [{ name: "Guide.md", id: "guide" }] }],
+      [{ folders: [{ name: "node_modules", id: "modules" }], files: [{ name: "Late.md", id: "late" }] }],
+    ] } },
+    projectFiles: { guide },
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await selectContextMenuAction(page, "Show Project Sidebar");
+
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  const modules = sidebar.getByText("node_modules", { exact: true });
+  await expect(sidebar.getByRole("button", { name: "index.md" })).toBeVisible();
+  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await expect(modules).toHaveCount(0);
+  releaseNestedFiles();
+  await expect(modules).toBeVisible();
+  await modules.click();
+  await sidebar.getByText("package", { exact: true }).click();
+  const file = sidebar.getByRole("button", { name: "Guide.md" });
+  await file.click();
+  await expect(page.getByRole("heading", { name: "Package guide" })).toBeVisible();
+  await expect(file).toHaveAttribute("aria-current", "page");
+  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await sidebar.getByRole("button", { name: "Hide Project Sidebar" }).click();
+  await expect.poll(() => stopped.length).toBe(1);
+  releaseLastFiles();
+  await expect(sidebar).toBeHidden();
+});
 
 test("reads the packaged third-party licenses offline from the context menu", async ({ page }) => {
   const externalRequests = await serveViewer(page, []);

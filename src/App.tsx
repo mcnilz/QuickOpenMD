@@ -4,6 +4,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { MarkdownDocument } from "./MarkdownDocument";
 import type { LinkDestination } from "./MarkdownDocument";
+import { ProjectSidebar } from "./ProjectSidebar";
+import type { DocumentProject } from "./ProjectSidebar";
 import { selectedMarkdown } from "./markdownSelection";
 
 interface ReadingPosition {
@@ -12,7 +14,7 @@ interface ReadingPosition {
 }
 
 export interface DocumentView {
-  document: { id: number; name: string; text: string; position?: ReadingPosition } | null;
+  document: { id: number; name: string; text: string; position?: ReadingPosition; project?: DocumentProject } | null;
   error: string | null;
   refreshWarning?: string;
   droppedFile?: string;
@@ -94,6 +96,7 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
+  const [projectSidebarOpen, setProjectSidebarOpen] = useState(false);
   const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
@@ -141,6 +144,21 @@ export function App() {
 
   const currentDocument = view?.document;
   const documentId = currentDocument?.id;
+
+  function toggleProjectSidebar() {
+    contextMenu.current?.hidePopover();
+    setProjectSidebarOpen(!projectSidebarOpen);
+    if (projectSidebarOpen) reader.current?.focus({ preventScroll: true });
+  }
+
+  function openProjectFile(fileId: string) {
+    setConnectionError(null);
+    const position = captureReadingPosition(reader.current);
+    void invoke("open_project_file", { documentId, fileId, position }).catch(() => {
+      if (latestDocument.current?.id === documentId) setConnectionError("Could not open the project Markdown file.");
+    });
+  }
+
   const openLink = useCallback((path: string, destination: LinkDestination) => {
     setConnectionError(null);
     const target = destination === "currentWindow"
@@ -342,6 +360,11 @@ export function App() {
         <button type="button" onClick={chooseFile} aria-keyshortcuts="Control+O">
           Open File <kbd aria-hidden="true">Ctrl+O</kbd>
         </button>
+        {documentId !== undefined && (
+          <button type="button" onClick={toggleProjectSidebar}>
+            {projectSidebarOpen ? "Hide Project Sidebar" : "Show Project Sidebar"}
+          </button>
+        )}
         {canSetFileAssociations && (
           <>
             <button type="button" onClick={() => void setFileAssociations("register")}>Register File Associations</button>
@@ -363,21 +386,27 @@ export function App() {
         )}
       </div>
 
-      <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
-        onPointerOver={(event) => {
-          if (event.pointerType !== "touch") setLinkPreview(readLinkPreview(event.target));
-        }}
-        onPointerLeave={() => setLinkPreview(undefined)}>
-        {text !== undefined ? (
-          <MarkdownDocument key={documentId} text={text} reader={reader} openLink={openLink} />
-        ) : (
-          <div className="welcome">
-            <span className="document-icon" aria-hidden="true" />
-            <h1>Open a Markdown file</h1>
-            <p>Drop a Markdown file here, right-click to open one, or press <kbd>Ctrl+O</kbd>.</p>
-          </div>
+      <div className="reading-area">
+        {projectSidebarOpen && currentDocument && (
+          <ProjectSidebar key={currentDocument.project?.id} project={currentDocument.project}
+            onClose={toggleProjectSidebar} onOpen={openProjectFile} />
         )}
-      </main>
+        <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
+          onPointerOver={(event) => {
+            if (event.pointerType !== "touch") setLinkPreview(readLinkPreview(event.target));
+          }}
+          onPointerLeave={() => setLinkPreview(undefined)}>
+          {text !== undefined ? (
+            <MarkdownDocument key={documentId} text={text} reader={reader} openLink={openLink} />
+          ) : (
+            <div className="welcome">
+              <span className="document-icon" aria-hidden="true" />
+              <h1>Open a Markdown file</h1>
+              <p>Drop a Markdown file here, right-click to open one, or press <kbd>Ctrl+O</kbd>.</p>
+            </div>
+          )}
+        </main>
+      </div>
       {linkPreview && (
         <div className="link-preview" role="status" aria-label="Link destination" tabIndex={0}>{linkPreview}</div>
       )}

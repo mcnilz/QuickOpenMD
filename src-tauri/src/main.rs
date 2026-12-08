@@ -5,12 +5,13 @@ mod documents;
 mod external_browser;
 mod file_associations;
 mod mermaid_renderer;
+mod project_sidebar;
 mod viewer_window;
 
 use documents::{
-    MAIN_WINDOW, ViewerWindows, choose_markdown, focus_window, go_back, open_activation, open_drop,
-    open_markdown_link, read_document, resolve_drop, subscribe_to_documents, viewer_windows,
-    watch_documents,
+    MAIN_WINDOW, ViewerWindows, browse_project, choose_markdown, focus_window, go_back,
+    open_activation, open_drop, open_markdown_link, open_project_file, read_document, resolve_drop,
+    stop_project_scan, subscribe_to_documents, viewer_windows, watch_documents,
 };
 use file_associations::set_file_associations;
 use std::{path::PathBuf, sync::Mutex};
@@ -55,6 +56,9 @@ fn main() {
             subscribe_to_documents,
             choose_markdown,
             open_markdown_link,
+            browse_project,
+            stop_project_scan,
+            open_project_file,
             external_browser::open_external_url,
             go_back,
             resolve_drop,
