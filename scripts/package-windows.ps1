@@ -38,10 +38,8 @@ try {
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
             $download = "$path.$([Guid]::NewGuid().ToString('N')).download"
             try {
-                Invoke-WebRequest -UseBasicParsing -Uri $source.url -OutFile $download
-                if ((Get-Sha256 $download) -ne $source.sha256) {
-                    throw "Source archive checksum does not match the license review for $($source.name)."
-                }
+                & node scripts/download-release-source.mjs $source.name $download
+                if ($LASTEXITCODE -ne 0) { throw "Could not download $($source.name)." }
                 Move-Item -LiteralPath $download -Destination $path -Force
             } finally {
                 if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download }

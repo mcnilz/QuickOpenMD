@@ -102,12 +102,12 @@ To verify the archive, extract it on a Linux system with the documented runtime 
 
 QuickOpenMD follows [Semantic Versioning](https://semver.org/) from its initial `0.1.0` version. During initial development, increment the patch for compatible fixes and the minor for features or breaking changes. Use `1.0.0` to mark the first stable release. After that, increment the major for breaking changes to documented behavior, the minor for compatible features, and the patch for compatible fixes.
 
-1. Use the reviewed Rust toolchain and run `npm run release:prepare -- v0.1.2`, substituting your intended tag. The command keeps prerelease and build metadata in the npm, Cargo, and Tauri manifests and their matching lockfile entries, refreshes the license review, and runs both release checks. If it reports that a separate review is required, follow [AGENTS.md](AGENTS.md) and rerun the command.
+1. Use the reviewed Rust toolchain and run `npm run release:prepare -- v0.1.2`, substituting your intended tag. The command preserves prerelease and build metadata across the npm, Cargo, and Tauri version entries. Before saving version changes, it validates the versions, license review, and locked Linux x64 Cargo inventory. On Windows, it accounts for the reviewed Windows host dependencies of procedural macros. If the license evidence or inventory differs from the review, follow [AGENTS.md](AGENTS.md) and rerun the command.
 2. Review the diff and run `npm test`. To build the archives locally, run `npm run release:windows -- v0.1.2` on Windows and `npm run release:linux -- v0.1.2` on Linux. Both commands write to the Cargo target directory's `distribution` folder.
 3. Commit the release changes, then tag that commit with `git tag -a v0.1.2 -m "QuickOpenMD 0.1.2"` and push the tag with `git push origin v0.1.2`.
 4. Check the [Release QuickOpenMD workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release.yml). Both build jobs must pass before the publication job publishes the GitHub Release. The publication job downloads both assets and verifies their checksums. Confirm that the release's **Assets** list includes the Windows x64 ZIP and Linux x64 `tar.gz` for the tag.
 
-Both archives include the executable, project license, third-party notices, and the required source archives.
+Both archives include the executable, project license, third-party notices, and the required source archives. Source downloads retry HTTP 429 up to three times, starting with a five-second wait. They honor a longer `Retry-After` up to two minutes and verify each downloaded archive against the reviewed SHA-256 hash.
 
 ## License
 

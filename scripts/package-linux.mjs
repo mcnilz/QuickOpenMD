@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { downloadReleaseSource } from "./download-release-source.mjs";
+import { verifyLinuxCargoInventory } from "./linux-cargo-inventory.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const executableName = "QuickOpenMD";
@@ -26,18 +27,7 @@ try {
   if (!installedRust.includes(`commit-hash: ${rust.commit}`) || !installedRust.includes(`host: ${linux.target}`)) {
     throw new Error(`The Linux release requires the reviewed Rust ${rust.version} toolchain for ${linux.target}.`);
   }
-  const tree = execFileSync("cargo", [
-    "tree", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--target", linux.target,
-    "--features", "tauri/custom-protocol", "--edges", "normal", "--prefix", "none", "--format", "{p} | {l}",
-  ], commandOptions);
-  const packages = tree.trim().split("\n").slice(1).map((line) => {
-    const [, name, version, terms] = line.match(/^(\S+) v(\S+).*? \| (.*?)(?: \(\*\))?$/);
-    return `${name} ${version} | ${terms}`;
-  });
-  const inventory = [...new Set(packages)].sort().join("\n");
-  if (createHash("sha256").update(inventory).digest("hex") !== linux.cargoInventorySha256) {
-    throw new Error("The Linux Cargo dependency inventory differs from the license review.");
-  }
+  verifyLinuxCargoInventory(root, linux);
 
   execFileSync("npm", ["run", "tauri", "--", "build", "--target", linux.target, "--", "--locked"], {
     ...commandOptions, stdio: ["inherit", "inherit", "inherit"],
@@ -72,15 +62,9 @@ try {
     const members = [executableName, "LICENSE", noticesName];
     if (sourceArchives.length) {
       await mkdir(join(staging, "third-party-source"));
-      for (const { name, url, sha256 } of sourceArchives) {
-        const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-        if (!response.ok) throw new Error(`Could not download ${name} (HTTP ${response.status}).`);
-        const contents = Buffer.from(await response.arrayBuffer());
-        if (createHash("sha256").update(contents).digest("hex") !== sha256) {
-          throw new Error(`Source archive checksum does not match the license review for ${name}.`);
-        }
-        const member = join("third-party-source", name);
-        await writeFile(join(staging, member), contents);
+      for (const source of sourceArchives) {
+        const member = join("third-party-source", source.name);
+        await writeFile(join(staging, member), await downloadReleaseSource(source));
         members.push(member);
       }
     }

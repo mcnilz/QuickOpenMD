@@ -106,6 +106,24 @@ test("leaves the checkout intact when the prepared release fails the version che
   assert.deepEqual(release.snapshot(), original);
 });
 
+test("rejects a stale Linux Cargo inventory before installing any version changes", (t) => {
+  const release = fixture(t);
+  const review = release.review();
+  review.linux.cargoInventorySha256 = "0".repeat(64);
+  release.write(reviewPath, JSON.stringify(review));
+  const evidence = release.run("check-licenses.mjs", "--inputs");
+  assert.equal(evidence.status, 0, evidence.stderr);
+  review.assessment.for = JSON.parse(evidence.stdout).assessmentFor;
+  release.write(reviewPath, JSON.stringify(review));
+  const original = release.snapshot();
+
+  const result = release.run("prepare-release.mjs", "v1.2.3");
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Linux Cargo dependency inventory differs from the license review/);
+  assert.deepEqual(release.snapshot(), original);
+});
+
 test("checks an already prepared tag without rewriting its license assessment", (t) => {
   const release = fixture(t);
   const original = release.snapshot();

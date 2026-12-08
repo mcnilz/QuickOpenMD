@@ -3,6 +3,7 @@ import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findLocalCargoPackage } from "./cargo-lock.mjs";
+import { verifyLinuxCargoInventory } from "./linux-cargo-inventory.mjs";
 
 const reviewPath = "licenses/review.json";
 const staging = resolve(".release-prepare");
@@ -119,11 +120,11 @@ function prepare(tag, version) {
   }
   licenseBaseline(candidate);
 
+  const review = JSON.parse(originals.get(reviewPath));
   const changes = versionEdits(originals, version);
   if (changes.size) {
     for (const [path, contents] of changes) writeFileSync(join(candidate, path), contents);
     const evidence = JSON.parse(check("check-licenses", candidate, "--inputs"));
-    const review = JSON.parse(originals.get(reviewPath));
     review.inputs = evidence.inputs;
     review.assessment = {
       for: evidence.assessmentFor,
@@ -136,6 +137,7 @@ function prepare(tag, version) {
 
   check("check-versions", candidate, tag);
   check("check-licenses", candidate);
+  verifyLinuxCargoInventory(candidate, review.linux);
   for (const [path, contents] of originals) {
     if (!readFileSync(path).equals(contents)) throw new Error(`${path} changed during release preparation. Retry the command.`);
   }
@@ -167,7 +169,7 @@ try {
       }
     }
   }
-  console.log(`Prepared ${version}. Version check passed. License check passed.`);
+  console.log(`Prepared ${version}. Version check passed. License check passed. Linux Cargo inventory check passed.`);
 } catch (error) {
   console.error(`Release preparation failed. ${error.message}`);
   process.exitCode = 1;
