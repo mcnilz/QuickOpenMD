@@ -23,9 +23,7 @@ export interface DocumentProject {
   currentFileId: string | null;
 }
 
-export interface ProjectSidebarReveal {
-  folders?: ProjectItem[];
-}
+export type ProjectSidebarReveal = { kind: "current-file" } | { kind: "directory-link"; folders: ProjectItem[] };
 
 interface ProjectSidebarProps {
   project?: DocumentProject;
@@ -38,20 +36,26 @@ export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSide
   const [folder, setFolder] = useState<{ root: string; name: string }>();
   const [entries, setEntries] = useState<ProjectEntry[]>([]);
   const [status, setStatus] = useState<"searching" | "finished" | "failed">("searching");
+  const [currentFileFolders, setCurrentFileFolders] = useState<ProjectItem[]>();
+  const fileFoldersById = useRef(new Map<string, ProjectItem[]>());
   const tree = useRef<HTMLDivElement>(null);
   const keepRevealInView = useRef(false);
   const revealedFile = useRef<HTMLButtonElement | null>(null);
   const projectId = project?.id;
   const currentFileId = project?.currentFileId ?? null;
-  const revealedFolders = reveal?.folders;
+  const revealedFolders = reveal?.kind === "directory-link" ? reveal.folders : undefined;
   const revealedId = revealedFolders?.at(-1)?.id;
   const revealedParents = useMemo(() => new Set(revealedFolders?.slice(0, -1).map(({ id }) => id)), [revealedFolders]);
-  const currentFileParents = useMemo(() => reveal && currentFileId ? findFileParents(entries, currentFileId) : undefined,
-    [entries, reveal, currentFileId]);
+  const currentFileParents = useMemo(() => new Set(currentFileFolders?.map(({ id }) => id)), [currentFileFolders]);
   // The target may be empty or may not have arrived in a scan batch yet.
   const visibleEntries = useMemo(() => revealedId && revealedFolders
     ? mergeFolderFiles(entries, { folders: revealedFolders, files: [] })
     : entries, [entries, revealedFolders, revealedId]);
+
+  useLayoutEffect(() => {
+    const folders = reveal && currentFileId !== null ? fileFoldersById.current.get(currentFileId) : undefined;
+    if (folders !== currentFileFolders) setCurrentFileFolders(folders);
+  }, [entries, reveal, currentFileId, currentFileFolders]);
 
   useLayoutEffect(() => {
     keepRevealInView.current = Boolean(reveal);
@@ -100,6 +104,9 @@ export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSide
           setFolder({ root: event.root, name: event.name });
           break;
         case "found":
+          for (const { folders, files } of event.groups) {
+            for (const file of files) fileFoldersById.current.set(file.id, folders);
+          }
           setEntries((current) => event.groups.reduce((next, group) => mergeFolderFiles(next, group), current));
           break;
         case "finished":
@@ -144,20 +151,6 @@ function sortEntries(left: ProjectEntry, right: ProjectEntry) {
   return left.name.localeCompare(right.name);
 }
 
-function findFileParents(entries: ProjectEntry[], fileId: string): Set<string> | undefined {
-  for (const entry of entries) {
-    if (entry.kind === "file") {
-      if (entry.id === fileId) return new Set();
-    } else {
-      const parents = findFileParents(entry.children, fileId);
-      if (parents) {
-        parents.add(entry.id);
-        return parents;
-      }
-    }
-  }
-}
-
 function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, depth = 0): ProjectEntry[] {
   const { folders, files } = group;
   const folder = folders[depth];
@@ -179,7 +172,7 @@ function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, de
 
 interface ProjectEntryActions {
   currentFileId: string | null;
-  currentFileParents?: ReadonlySet<string>;
+  currentFileParents: ReadonlySet<string>;
   revealedId?: string;
   revealedParents: ReadonlySet<string>;
   onOpen: ProjectSidebarProps["onOpen"];
@@ -211,7 +204,7 @@ function ProjectDirectory({ entry, ...actions }: {
     <details data-reveal-parent={revealParent || undefined}
       onToggle={(event) => { if (event.currentTarget.open) setVisited(true); }}>
       <summary data-revealed-directory={entry.id === actions.revealedId || undefined}>{entry.name}</summary>
-      {(visited || revealParent || actions.currentFileParents?.has(entry.id)) && <ProjectEntries entries={entry.children} {...actions} />}
+      {(visited || revealParent || actions.currentFileParents.has(entry.id)) && <ProjectEntries entries={entry.children} {...actions} />}
     </details>
   );
 }

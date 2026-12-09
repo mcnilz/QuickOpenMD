@@ -168,6 +168,11 @@ async function selectContextMenuAction(page: Page, name = "Open File") {
   await page.getByRole("button", { name }).click();
 }
 
+const sidebarFillerFolders: ProjectFolderFiles[] = Array.from({ length: 30 }, (_, index) => ({
+  folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
+  files: [{ name: "Readme.md", id: `readme-${index}` }],
+}));
+
 test("keeps the tree open within a project and reloads it when the project changes", async ({ page }) => {
   const scans: string[] = [];
   await page.exposeFunction("waitForProject", (projectId: string) => { scans.push(projectId); });
@@ -279,14 +284,10 @@ test("reveals and highlights the open file when showing the Project Sidebar", as
     document: { id: 1, name: "index.md", text: "# Project index", project: { id: "repo", currentFileId: "index" } },
     error: null,
   };
-  const earlierFolders = Array.from({ length: 30 }, (_, index) => ({
-    folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
-    files: [{ name: "Readme.md", id: `readme-${index}` }],
-  }));
   await serveViewer(page, [index], [], {
     trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
-      earlierFolders,
+      sidebarFillerFolders,
       [{ folders: [{ name: "z-docs", id: "docs" }, { name: "guides", id: "guides" }],
         files: [{ name: "index.md", id: "index" }, { name: "other.md", id: "other" }] }],
     ] } },
@@ -335,15 +336,11 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   const empty = { name: "empty", id: "empty" };
   const guides = { name: "guides", id: "guides" };
   const indexFolder = { name: "a-index", id: "index-folder" };
-  const earlierFolders = Array.from({ length: 30 }, (_, index) => ({
-    folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
-    files: [{ name: "Readme.md", id: `readme-${index}` }],
-  }));
   await serveViewer(page, [index], [], {
     directoryLinks: { "z-docs/empty/": [docs, empty], "z-docs/guides": [docs, guides] },
     trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
-      earlierFolders,
+      sidebarFillerFolders,
       [
         { folders: [docs, guides], files: [{ name: "Guide.md", id: "guide" }] },
         { folders: [indexFolder], files: [{ name: "index.md", id: "index" }] },

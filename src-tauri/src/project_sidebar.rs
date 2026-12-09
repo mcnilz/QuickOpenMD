@@ -84,10 +84,16 @@ impl ProjectLocation {
             return Ok(None);
         };
 
-        let current_file_id = (ancestor == directory).then(|| {
-            let current_file = resolved.join(document.file_name().unwrap_or_default());
-            entry_id(root, &current_file)
-        });
+        let current_file_id = document
+            .file_name()
+            .filter(|_| ancestor == directory)
+            .map(|name| {
+                let current_file = resolved.join(name);
+                #[cfg(windows)]
+                let current_file = windows_entry_name(&current_file)
+                    .map_or(current_file, |name| resolved.join(name));
+                entry_id(root, &current_file)
+            });
         Ok(Some(Self {
             root: root.into(),
             id: path_id(root),
@@ -268,6 +274,38 @@ fn is_project_path(root: &Path, canonical: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn windows_entry_name(path: &Path) -> Option<std::ffi::OsString> {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+
+    let name = path.file_name()?;
+    if name
+        .as_encoded_bytes()
+        .iter()
+        .any(|byte| matches!(byte, 0 | b'*' | b'?'))
+    {
+        return None;
+    }
+    let pattern: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut entry = WIN32_FIND_DATAW::default();
+    // SAFETY: The lookup takes a NUL-terminated path and writes to the initialized result buffer.
+    let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut entry) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: A successful search returned this handle, which is closed exactly once.
+    unsafe { FindClose(handle) };
+    let end = entry.cFileName.iter().position(|&unit| unit == 0)?;
+    Some(OsString::from_wide(&entry.cFileName[..end]))
+}
+
+#[cfg(windows)]
 fn can_redirect(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -438,6 +476,51 @@ mod tests {
         assert_eq!(files, ["Current.md", "Guide.MARKDOWN"]);
         let vanished = fixture.0.join("missing/notes.md");
         assert!(ProjectLocation::find(&vanished).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identifies_the_scanned_file_when_opened_with_different_casing() {
+        let fixture = Fixture::new("filename-casing");
+        let current = fixture.write("repo/Docs/Guide.md");
+        fixture.write("repo/.git/config");
+        let requested = current.with_file_name("guide.MD");
+        assert!(requested.is_file());
+
+        let location = ProjectLocation::find(&requested).unwrap().unwrap();
+        let batches = scan_fixture(&location.root);
+        let files = &batches[0].groups[0].files;
+        assert_eq!(files[0].name, "Guide.md");
+        assert_eq!(location.current_file_id.as_ref(), Some(&files[0].id));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identifies_the_scanned_alias_when_opened_with_different_casing() {
+        use std::os::windows::fs::symlink_file;
+        use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+        let fixture = Fixture::new("alias-casing");
+        let target = fixture.write("repo/Docs/Guide.md");
+        fixture.write("repo/.git/config");
+        if let Err(error) = symlink_file(&target, target.with_file_name("Alias.md")) {
+            if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+                eprintln!("Skipping the symlink check because Windows denied symlink creation.");
+                return;
+            }
+            panic!("Could not create the Markdown symlink: {error}");
+        }
+
+        let requested = target.with_file_name("alias.MD");
+        assert!(requested.is_file());
+        let location = ProjectLocation::find(&requested).unwrap().unwrap();
+        let batches = scan_fixture(&location.root);
+        let alias = batches[0].groups[0]
+            .files
+            .iter()
+            .find(|file| file.name == "Alias.md")
+            .unwrap();
+        assert_eq!(location.current_file_id.as_ref(), Some(&alias.id));
     }
 
     #[test]

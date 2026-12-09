@@ -96,7 +96,7 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
-  const [projectSidebar, setProjectSidebar] = useState<{ reveal?: ProjectSidebarReveal }>();
+  const [projectSidebar, setProjectSidebar] = useState<ProjectSidebarReveal | "keep-position">();
   const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
@@ -120,7 +120,7 @@ export function App() {
       const previous = latestDocument.current;
       if (previous?.id !== next.document?.id) {
         contextMenu.current?.hidePopover();
-        setProjectSidebar((sidebar) => sidebar?.reveal ? {} : sidebar);
+        setProjectSidebar((sidebar) => sidebar ? "keep-position" : undefined);
         readingPosition.current = next.document?.position ?? null;
       } else if (previous?.text !== next.document?.text) {
         readingPosition.current ??= { scrollTop: reader.current?.scrollTop ?? 0 };
@@ -154,7 +154,7 @@ export function App() {
       setProjectSidebar(undefined);
       reader.current?.focus({ preventScroll: true });
     } else if (currentDocument) {
-      setProjectSidebar({ reveal: {} });
+      setProjectSidebar({ kind: "current-file" });
     }
   }
 
@@ -176,7 +176,7 @@ export function App() {
     const isCurrent = () => latestDocument.current?.id === documentId && latestLinkRequest.current === request;
     void invoke<ProjectItem[] | null>("follow_document_link", { documentId, path, target }).then((folders) => {
       if (!folders || !isCurrent()) return;
-      setProjectSidebar({ reveal: { folders } });
+      setProjectSidebar({ kind: "directory-link", folders });
     }).catch(() => {
       if (isCurrent()) setConnectionError("Could not follow the link.");
     });
@@ -402,7 +402,8 @@ export function App() {
       <div className="reading-area">
         {projectSidebar && currentDocument && (
           <ProjectSidebar key={currentDocument.project?.id} project={currentDocument.project}
-            reveal={projectSidebar.reveal} onClose={toggleProjectSidebar} onOpen={openProjectFile} />
+            reveal={projectSidebar === "keep-position" ? undefined : projectSidebar}
+            onClose={toggleProjectSidebar} onOpen={openProjectFile} />
         )}
         <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
           onPointerOver={(event) => {
