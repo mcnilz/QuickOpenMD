@@ -5,7 +5,7 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import { MarkdownDocument } from "./MarkdownDocument";
 import type { LinkDestination } from "./MarkdownDocument";
 import { ProjectSidebar } from "./ProjectSidebar";
-import type { DocumentProject } from "./ProjectSidebar";
+import type { DocumentProject, ProjectItem } from "./ProjectSidebar";
 import { selectedMarkdown } from "./markdownSelection";
 
 interface ReadingPosition {
@@ -97,6 +97,7 @@ export function App() {
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [projectSidebarOpen, setProjectSidebarOpen] = useState(false);
+  const [directoryReveal, setDirectoryReveal] = useState<{ documentId: number; folders: ProjectItem[] }>();
   const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
@@ -111,6 +112,7 @@ export function App() {
   const licensesDialog = useRef<HTMLDialogElement>(null);
   const cancelDrop = useRef<HTMLButtonElement>(null);
   const latestDocument = useRef<DocumentView["document"]>(null);
+  const latestLinkRequest = useRef(0);
   const readingPosition = useRef<ReadingPosition | null>(null);
   const hasOpenDialog = useCallback(() => Boolean(dropDialog.current?.open || licensesDialog.current?.open), []);
 
@@ -148,7 +150,11 @@ export function App() {
   function toggleProjectSidebar() {
     contextMenu.current?.hidePopover();
     setProjectSidebarOpen(!projectSidebarOpen);
-    if (projectSidebarOpen) reader.current?.focus({ preventScroll: true });
+    if (projectSidebarOpen) {
+      latestLinkRequest.current += 1;
+      setDirectoryReveal(undefined);
+      reader.current?.focus({ preventScroll: true });
+    }
   }
 
   function openProjectFile(fileId: string) {
@@ -160,12 +166,19 @@ export function App() {
   }
 
   const openLink = useCallback((path: string, destination: LinkDestination) => {
+    if (documentId === undefined) return;
     setConnectionError(null);
+    const request = ++latestLinkRequest.current;
     const target = destination === "currentWindow"
       ? { window: destination, position: captureReadingPosition(reader.current) }
       : { window: destination };
-    void invoke("open_markdown_link", { documentId, path, target }).catch(() => {
-      setConnectionError("Could not open the linked Markdown file.");
+    const isCurrent = () => latestDocument.current?.id === documentId && latestLinkRequest.current === request;
+    void invoke<ProjectItem[] | null>("follow_document_link", { documentId, path, target }).then((folders) => {
+      if (!folders || !isCurrent()) return;
+      setDirectoryReveal({ documentId, folders });
+      setProjectSidebarOpen(true);
+    }).catch(() => {
+      if (isCurrent()) setConnectionError("Could not follow the link.");
     });
   }, [documentId]);
 
@@ -389,6 +402,7 @@ export function App() {
       <div className="reading-area">
         {projectSidebarOpen && currentDocument && (
           <ProjectSidebar key={currentDocument.project?.id} project={currentDocument.project}
+            revealedFolders={directoryReveal?.documentId === currentDocument.id ? directoryReveal.folders : undefined}
             onClose={toggleProjectSidebar} onOpen={openProjectFile} />
         )}
         <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}

@@ -1,5 +1,7 @@
 use crate::document_watcher::{DocumentWatch, DocumentWatcher};
-use crate::project_sidebar::{ProjectFile, ProjectLocation, ProjectScanEvent, scan_project};
+use crate::project_sidebar::{
+    ProjectFile, ProjectItem, ProjectLocation, ProjectScanEvent, scan_project,
+};
 use crate::viewer_window::build_viewer;
 use serde::Serialize;
 use std::{
@@ -608,43 +610,72 @@ pub(crate) enum LinkTarget {
 }
 
 #[tauri::command]
-pub(crate) fn open_markdown_link(
+pub(crate) async fn follow_document_link(
     window: WebviewWindow,
     document_id: u64,
     path: String,
     target: LinkTarget,
-) -> Result<(), String> {
+) -> Result<Option<Vec<ProjectItem>>, String> {
     let relative_path = Path::new(&path);
-    if relative_path.has_root() || path.contains(':') || !is_markdown(relative_path) {
-        return Err("The link must point to a Markdown file using a relative path.".into());
+    if path.is_empty() || relative_path.has_root() || path.starts_with('\\') || path.contains(':') {
+        return Err("The link must use a relative path.".into());
     }
+    let markdown = is_markdown(relative_path);
+    let current_window = matches!(target, LinkTarget::CurrentWindow { .. });
 
     let app = window.app_handle();
     let label = window.label();
-    let (destination, target) = {
-        let mut viewers = viewer_windows(app);
-        let Some(requests) = viewers.windows.get_mut(label) else {
-            return Ok(());
+    let (path, project, latest) = {
+        let viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get(label) else {
+            return Ok(None);
         };
         let Some(active) = requests.navigation_source(document_id) else {
-            return Ok(());
+            return Ok(None);
         };
         let directory = active
             .path
             .requested
             .parent()
             .unwrap_or_else(|| Path::new(""));
-        let path = directory.join(relative_path);
-        let destination = match target {
+        (
+            directory.join(relative_path),
+            active.path.project.clone(),
+            requests.latest,
+        )
+    };
+
+    let (path, is_directory, folders) = tauri::async_runtime::spawn_blocking(move || {
+        let directory = fs::canonicalize(&path).ok().filter(|path| path.is_dir());
+        let folders = directory
+            .as_deref()
+            .filter(|_| current_window)
+            .and_then(|directory| project?.directory_folders(directory));
+        (path, directory.is_some(), folders)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let destination = {
+        let mut viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get_mut(label) else {
+            return Ok(None);
+        };
+        if requests.latest != latest || requests.navigation_source(document_id).is_none() {
+            return Ok(None);
+        }
+        if is_directory || !markdown {
+            return Ok(folders);
+        }
+        match target {
             LinkTarget::CurrentWindow { position } => OpenDestination::Current(
                 requests.current_request(label, Navigation::FollowLink(position)),
             ),
             LinkTarget::NewWindow => OpenDestination::NewWindow(requests.new_window_source(label)),
-        };
-        (destination, path)
+        }
     };
-    destination.open(app, target);
-    Ok(())
+    destination.open(app, path);
+    Ok(None)
 }
 
 #[tauri::command]

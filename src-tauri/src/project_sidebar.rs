@@ -94,6 +94,17 @@ impl ProjectLocation {
             current_file_id,
         }))
     }
+
+    pub(crate) fn directory_folders(&self, canonical: &Path) -> Option<Vec<ProjectItem>> {
+        let relative = canonical.strip_prefix(&self.root).ok()?;
+        if relative
+            .components()
+            .any(|part| is_git_metadata(part.as_os_str()))
+        {
+            return None;
+        }
+        Some(folder_items(&self.root, canonical))
+    }
 }
 
 impl ProjectScanEvent {
@@ -216,16 +227,8 @@ fn batch(root: &Path, files: Vec<ProjectFile>) -> ProjectBatch {
         let directory = file.requested.parent().expect("The file has a parent");
         if current_directory != directory {
             current_directory = directory.to_owned();
-            let folders = directory
-                .ancestors()
-                .take_while(|path| *path != root)
-                .map(|path| ProjectItem {
-                    id: entry_id(root, path),
-                    name: display_name(path),
-                })
-                .collect::<Vec<_>>();
             groups.push(ProjectFolderFiles {
-                folders: folders.into_iter().rev().collect(),
+                folders: folder_items(root, directory),
                 files: Vec::new(),
             });
         }
@@ -241,6 +244,19 @@ fn batch(root: &Path, files: Vec<ProjectFile>) -> ProjectBatch {
         paths.push((id, file));
     }
     ProjectBatch { groups, paths }
+}
+
+fn folder_items(root: &Path, directory: &Path) -> Vec<ProjectItem> {
+    let mut folders: Vec<_> = directory
+        .ancestors()
+        .take_while(|path| *path != root)
+        .map(|path| ProjectItem {
+            id: entry_id(root, path),
+            name: display_name(path),
+        })
+        .collect();
+    folders.reverse();
+    folders
 }
 
 fn display_name(path: &Path) -> String {
@@ -321,6 +337,40 @@ mod tests {
         })
         .unwrap();
         batches
+    }
+
+    #[test]
+    fn reveals_empty_project_directories_without_including_git_metadata_or_outside_folders() {
+        let fixture = Fixture::new("linked-folders");
+        let current = fixture.write("manual/docs/index.md");
+        fixture.write("manual/.git/config");
+        let project = ProjectLocation::find(&current).unwrap().unwrap();
+        let empty = project.root.join("docs").join("empty folder");
+        fs::create_dir(&empty).unwrap();
+        let folders = project
+            .directory_folders(&empty.canonicalize().unwrap())
+            .unwrap();
+
+        assert_eq!(
+            folders
+                .iter()
+                .map(|folder| folder.name.as_str())
+                .collect::<Vec<_>>(),
+            ["docs", "empty folder"]
+        );
+        let batches = scan_fixture(&project.root);
+        assert_eq!(folders[0].id, batches[0].groups[0].folders[0].id);
+        assert!(project.directory_folders(&project.root).unwrap().is_empty());
+        assert!(
+            project
+                .directory_folders(&project.root.join(".git"))
+                .is_none()
+        );
+        assert!(
+            project
+                .directory_folders(project.root.parent().unwrap())
+                .is_none()
+        );
     }
 
     #[test]

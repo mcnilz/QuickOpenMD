@@ -9,9 +9,9 @@ mod project_sidebar;
 mod viewer_window;
 
 use documents::{
-    MAIN_WINDOW, ViewerWindows, browse_project, choose_markdown, focus_window, go_back,
-    open_activation, open_drop, open_markdown_link, open_project_file, read_document, resolve_drop,
-    stop_project_scan, subscribe_to_documents, viewer_windows, watch_documents,
+    MAIN_WINDOW, ViewerWindows, browse_project, choose_markdown, focus_window,
+    follow_document_link, go_back, open_activation, open_drop, open_project_file, read_document,
+    resolve_drop, stop_project_scan, subscribe_to_documents, viewer_windows, watch_documents,
 };
 use file_associations::set_file_associations;
 use std::{path::PathBuf, sync::Mutex};
@@ -55,7 +55,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             subscribe_to_documents,
             choose_markdown,
-            open_markdown_link,
+            follow_document_link,
             browse_project,
             stop_project_scan,
             open_project_file,

@@ -13,6 +13,7 @@ async function serveViewer(
   associationActions: string[] = [],
   navigation: {
     links?: Record<string, DocumentView | "newWindow">;
+    directoryLinks?: Record<string, ProjectFolderFiles["folders"]>;
     back?: DocumentView[];
     drops?: { choice: DropChoice; view: DocumentView }[];
     projects?: Record<string, { root: string; name: string; batches: ProjectFolderFiles[][] }>;
@@ -70,7 +71,9 @@ async function serveViewer(
             } else if (command === "choose_markdown") {
               const selection = selections.shift();
               if (selection) publish(selection);
-            } else if (command === "open_markdown_link") {
+            } else if (command === "follow_document_link") {
+              const folders = navigation.directoryLinks?.[args.path];
+              if (folders) return args.target.window === "currentWindow" ? folders : null;
               const target = navigation.links?.[args.path];
               if (args.target.window === "newWindow" && target === "newWindow") window.recordNewWindow(args.path);
               else if (args.target.window === "currentWindow" && target && target !== "newWindow") {
@@ -265,6 +268,59 @@ test("shows files while the background scan is running and stops the scan when h
   await expect.poll(() => stopped.length).toBe(1);
   releaseLastFiles();
   await expect(sidebar).toBeHidden();
+});
+
+test("reveals linked directories in the Project Sidebar while scanning", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 420 });
+  let releaseScan!: () => void;
+  const pendingBatch = new Promise<void>((resolve) => { releaseScan = resolve; });
+  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => index ? pendingBatch : undefined);
+
+  const index = {
+    document: {
+      id: 1,
+      name: "index.md",
+      text: "# Project index\n\n[Empty folder](z-docs/empty/) and [Guides](z-docs/guides)",
+      project: { id: "repo", currentFileId: "index" },
+    },
+    error: null,
+  };
+  const docs = { name: "z-docs", id: "docs" };
+  const empty = { name: "empty", id: "empty" };
+  const guides = { name: "guides", id: "guides" };
+  const earlierFolders = Array.from({ length: 30 }, (_, index) => ({
+    folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
+    files: [{ name: "Readme.md", id: `readme-${index}` }],
+  }));
+  await serveViewer(page, [index], [], {
+    directoryLinks: { "z-docs/empty/": [docs, empty], "z-docs/guides": [docs, guides] },
+    trackProjectScans: true,
+    projects: { repo: { root: "/repo", name: "repo", batches: [
+      earlierFolders,
+      [{ folders: [docs, guides], files: [{ name: "Guide.md", id: "guide" }] }],
+    ] } },
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  await expect(sidebar).toBeHidden();
+  await page.getByRole("link", { name: "Empty folder" }).click();
+  await expect(sidebar.getByText("empty", { exact: true })).toBeVisible();
+  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
+
+  const parent = sidebar.getByText("z-docs", { exact: true });
+  await parent.click();
+  await expect(sidebar.getByText("empty", { exact: true })).toBeHidden();
+  await page.getByRole("link", { name: "Guides" }).press("Enter");
+  const target = sidebar.getByText("guides", { exact: true });
+  await expect(target).toBeInViewport();
+
+  releaseScan();
+  await target.click();
+  await expect(sidebar.getByRole("button", { name: "Guide.md" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
 });
 
 test("reads the packaged third-party licenses offline from the context menu", async ({ page }) => {

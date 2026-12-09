@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-interface ProjectItem { id: string; name: string }
+export interface ProjectItem { id: string; name: string }
 
 type ProjectEntry = ProjectItem & (
   { kind: "directory"; children: ProjectEntry[] } | { kind: "file" }
@@ -25,15 +25,33 @@ export interface DocumentProject {
 
 interface ProjectSidebarProps {
   project?: DocumentProject;
+  revealedFolders?: ProjectItem[];
   onClose: () => void;
   onOpen: (fileId: string) => void;
 }
 
-export function ProjectSidebar({ project, onClose, onOpen }: ProjectSidebarProps) {
+export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: ProjectSidebarProps) {
   const [folder, setFolder] = useState<{ root: string; name: string }>();
   const [entries, setEntries] = useState<ProjectEntry[]>([]);
   const [status, setStatus] = useState<"searching" | "finished" | "failed">("searching");
+  const tree = useRef<HTMLDivElement>(null);
   const projectId = project?.id;
+  const revealedId = revealedFolders?.at(-1)?.id;
+  const revealedParents = useMemo(() => new Set(revealedFolders?.slice(0, -1).map(({ id }) => id)), [revealedFolders]);
+  // The target may be empty or may not have arrived in a scan batch yet.
+  const visibleEntries = useMemo(() => revealedId && revealedFolders
+    ? mergeFolderFiles(entries, { folders: revealedFolders, files: [] })
+    : entries, [entries, revealedFolders, revealedId]);
+
+  useLayoutEffect(() => {
+    const sidebarTree = tree.current;
+    if (!sidebarTree || !revealedFolders) return;
+    for (const parent of sidebarTree.querySelectorAll<HTMLDetailsElement>("[data-reveal-parent]")) {
+      parent.open = true;
+    }
+    if (revealedFolders.length === 0) sidebarTree.scrollTop = 0;
+    else sidebarTree.querySelector("[data-revealed-directory]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [revealedFolders]);
 
   useEffect(() => {
     if (projectId === undefined) return;
@@ -70,9 +88,10 @@ export function ProjectSidebar({ project, onClose, onOpen }: ProjectSidebarProps
         <button type="button" title="Hide Project Sidebar" aria-label="Hide Project Sidebar" onClick={onClose}>×</button>
       </div>
       {!project && <p role="status">Could not locate the document folder.</p>}
-      {entries.length > 0 && (
-        <div className="project-sidebar-tree">
-          <ProjectEntries entries={entries} currentFileId={project?.currentFileId ?? null} onOpen={onOpen} />
+      {visibleEntries.length > 0 && (
+        <div className="project-sidebar-tree" ref={tree}>
+          <ProjectEntries entries={visibleEntries} currentFileId={project?.currentFileId ?? null}
+            revealedId={revealedId} revealedParents={revealedParents} onOpen={onOpen} />
         </div>
       )}
       {project && status === "searching" && <p role="status">Finding project files…</p>}
@@ -108,6 +127,8 @@ function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, de
 
 interface ProjectEntryActions {
   currentFileId: string | null;
+  revealedId?: string;
+  revealedParents: ReadonlySet<string>;
   onOpen: ProjectSidebarProps["onOpen"];
 }
 
@@ -132,10 +153,12 @@ function ProjectDirectory({ entry, ...actions }: {
   entry: Extract<ProjectEntry, { kind: "directory" }>;
 } & ProjectEntryActions) {
   const [visited, setVisited] = useState(false);
+  const revealParent = actions.revealedParents.has(entry.id);
   return (
-    <details onToggle={(event) => { if (event.currentTarget.open) setVisited(true); }}>
-      <summary>{entry.name}</summary>
-      {visited && <ProjectEntries entries={entry.children} {...actions} />}
+    <details data-reveal-parent={revealParent || undefined}
+      onToggle={(event) => { if (event.currentTarget.open) setVisited(true); }}>
+      <summary data-revealed-directory={entry.id === actions.revealedId || undefined}>{entry.name}</summary>
+      {(visited || revealParent) && <ProjectEntries entries={entry.children} {...actions} />}
     </details>
   );
 }

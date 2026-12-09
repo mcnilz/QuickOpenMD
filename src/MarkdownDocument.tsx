@@ -7,10 +7,12 @@ import { DocumentMetadata, readFrontmatter } from "./DocumentMetadata";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { DiagramCache } from "./diagramQueue";
 
-function relativeMarkdownPath(href: string): string | undefined {
+const markdownExtension = /\.(md|markdown)$/i;
+
+function relativeDocumentPath(href: string): string | undefined {
   try {
     const path = decodeURIComponent(href.split(/[?#]/, 1)[0]);
-    if (/\.(md|markdown)$/i.test(path) && !/^[\\/]|:/.test(path)) return path;
+    if (path && !/^[\\/]|:/.test(path)) return path;
   } catch {
     // Omit links with malformed URL encoding.
   }
@@ -31,13 +33,14 @@ type OpenLink = (path: string, destination: LinkDestination) => void;
 function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: OpenLink, diagrams: DiagramCache): Components {
   return {
     a({ children, href }) {
-      const path = href && relativeMarkdownPath(href);
+      const path = href && relativeDocumentPath(href);
       if (path) {
+        const markdown = markdownExtension.test(path);
         return (
           <a
             className="document-link"
             href={href}
-            data-link-preview={path}
+            data-link-preview={markdown ? path : undefined}
             onClick={(event) => {
               event.preventDefault();
               openLink(path, "currentWindow");
@@ -48,7 +51,7 @@ function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: Ope
             onAuxClick={(event) => {
               if (event.button === 1) {
                 event.preventDefault();
-                openLink(path, "newWindow");
+                if (markdown) openLink(path, "newWindow");
               }
             }}
             onDragStart={(event) => event.preventDefault()}

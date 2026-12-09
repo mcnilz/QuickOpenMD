@@ -185,7 +185,8 @@ kbd {
 
 .project-sidebar-header button { padding: .15rem .4rem; font-size: 1.15rem; line-height: 1; }
 .project-sidebar-tree button { inline-size: 100%; padding-inline-start: 1.15rem; }
-.project-sidebar :is(button, summary):hover, .project-sidebar button[aria-current] { background: #eff2e9; }
+.project-sidebar :is(button, summary):hover,
+.project-sidebar :is(button[aria-current], summary[data-revealed-directory]) { background: #eff2e9; }
 .project-sidebar :is(button, summary):focus-visible { outline-offset: -2px; }
 
 .reader {
