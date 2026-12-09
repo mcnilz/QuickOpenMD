@@ -95,15 +95,8 @@ impl ProjectLocation {
         }))
     }
 
-    pub(crate) fn directory_folders(&self, canonical: &Path) -> Option<Vec<ProjectItem>> {
-        let relative = canonical.strip_prefix(&self.root).ok()?;
-        if relative
-            .components()
-            .any(|part| is_git_metadata(part.as_os_str()))
-        {
-            return None;
-        }
-        Some(folder_items(&self.root, canonical))
+    pub(crate) fn folders_to_directory(&self, canonical: &Path) -> Option<Vec<ProjectItem>> {
+        is_project_path(&self.root, canonical).then(|| folder_items(&self.root, canonical))
     }
 }
 
@@ -194,11 +187,7 @@ fn project_entry(root: &Path, entry: fs::DirEntry) -> Option<(bool, ProjectFile)
     let metadata = entry.metadata().ok()?;
     let canonical = if can_redirect(&metadata) {
         let canonical = fs::canonicalize(&path).ok()?;
-        let relative = canonical.strip_prefix(root).ok()?;
-        if relative
-            .components()
-            .any(|part| is_git_metadata(part.as_os_str()))
-        {
+        if !is_project_path(root, &canonical) {
             return None;
         }
         canonical
@@ -268,6 +257,14 @@ fn display_name(path: &Path) -> String {
 
 fn is_git_metadata(name: &OsStr) -> bool {
     name == ".git" || (cfg!(windows) && name.eq_ignore_ascii_case(".git"))
+}
+
+fn is_project_path(root: &Path, canonical: &Path) -> bool {
+    canonical.strip_prefix(root).is_ok_and(|relative| {
+        !relative
+            .components()
+            .any(|part| is_git_metadata(part.as_os_str()))
+    })
 }
 
 #[cfg(windows)]
@@ -348,7 +345,7 @@ mod tests {
         let empty = project.root.join("docs").join("empty folder");
         fs::create_dir(&empty).unwrap();
         let folders = project
-            .directory_folders(&empty.canonicalize().unwrap())
+            .folders_to_directory(&empty.canonicalize().unwrap())
             .unwrap();
 
         assert_eq!(
@@ -360,15 +357,20 @@ mod tests {
         );
         let batches = scan_fixture(&project.root);
         assert_eq!(folders[0].id, batches[0].groups[0].folders[0].id);
-        assert!(project.directory_folders(&project.root).unwrap().is_empty());
         assert!(
             project
-                .directory_folders(&project.root.join(".git"))
+                .folders_to_directory(&project.root)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            project
+                .folders_to_directory(&project.root.join(".git"))
                 .is_none()
         );
         assert!(
             project
-                .directory_folders(project.root.parent().unwrap())
+                .folders_to_directory(project.root.parent().unwrap())
                 .is_none()
         );
     }

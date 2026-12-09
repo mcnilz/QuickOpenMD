@@ -40,6 +40,7 @@ function markdownComponents(reader: RefObject<HTMLElement | null>, openLink: Ope
           <a
             className="document-link"
             href={href}
+            title={markdown ? undefined : href}
             data-link-preview={markdown ? path : undefined}
             onClick={(event) => {
               event.preventDefault();

@@ -35,6 +35,7 @@ export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: Pr
   const [entries, setEntries] = useState<ProjectEntry[]>([]);
   const [status, setStatus] = useState<"searching" | "finished" | "failed">("searching");
   const tree = useRef<HTMLDivElement>(null);
+  const keepDirectoryInView = useRef(false);
   const projectId = project?.id;
   const revealedId = revealedFolders?.at(-1)?.id;
   const revealedParents = useMemo(() => new Set(revealedFolders?.slice(0, -1).map(({ id }) => id)), [revealedFolders]);
@@ -45,13 +46,24 @@ export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: Pr
 
   useLayoutEffect(() => {
     const sidebarTree = tree.current;
+    keepDirectoryInView.current = Boolean(revealedId);
     if (!sidebarTree || !revealedFolders) return;
     for (const parent of sidebarTree.querySelectorAll<HTMLDetailsElement>("[data-reveal-parent]")) {
       parent.open = true;
     }
     if (revealedFolders.length === 0) sidebarTree.scrollTop = 0;
-    else sidebarTree.querySelector("[data-revealed-directory]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [revealedFolders]);
+  }, [revealedFolders, revealedId]);
+
+  useLayoutEffect(() => {
+    if (keepDirectoryInView.current) {
+      tree.current?.querySelector("[data-revealed-directory]")
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [revealedFolders, visibleEntries]);
+
+  function stopFollowingDirectory() {
+    keepDirectoryInView.current = false;
+  }
 
   useEffect(() => {
     if (projectId === undefined) return;
@@ -89,7 +101,8 @@ export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: Pr
       </div>
       {!project && <p role="status">Could not locate the document folder.</p>}
       {visibleEntries.length > 0 && (
-        <div className="project-sidebar-tree" ref={tree}>
+        <div className="project-sidebar-tree" ref={tree}
+          onPointerDown={stopFollowingDirectory} onWheel={stopFollowingDirectory} onKeyDown={stopFollowingDirectory}>
           <ProjectEntries entries={visibleEntries} currentFileId={project?.currentFileId ?? null}
             revealedId={revealedId} revealedParents={revealedParents} onOpen={onOpen} />
         </div>

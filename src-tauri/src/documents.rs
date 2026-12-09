@@ -625,9 +625,9 @@ pub(crate) async fn follow_document_link(
 
     let app = window.app_handle();
     let label = window.label();
-    let (path, project, latest) = {
-        let viewers = viewer_windows(app);
-        let Some(requests) = viewers.windows.get(label) else {
+    let (path, project, destination, latest) = {
+        let mut viewers = viewer_windows(app);
+        let Some(requests) = viewers.windows.get_mut(label) else {
             return Ok(None);
         };
         let Some(active) = requests.navigation_source(document_id) else {
@@ -638,11 +638,15 @@ pub(crate) async fn follow_document_link(
             .requested
             .parent()
             .unwrap_or_else(|| Path::new(""));
-        (
-            directory.join(relative_path),
-            active.path.project.clone(),
-            requests.latest,
-        )
+        let path = directory.join(relative_path);
+        let project = active.path.project.clone();
+        let destination = markdown.then(|| match target {
+            LinkTarget::CurrentWindow { position } => OpenDestination::Current(
+                requests.current_request(label, Navigation::FollowLink(position)),
+            ),
+            LinkTarget::NewWindow => OpenDestination::NewWindow(requests.new_window_source(label)),
+        });
+        (path, project, destination, requests.latest)
     };
 
     let (path, is_directory, folders) = tauri::async_runtime::spawn_blocking(move || {
@@ -650,31 +654,25 @@ pub(crate) async fn follow_document_link(
         let folders = directory
             .as_deref()
             .filter(|_| current_window)
-            .and_then(|directory| project?.directory_folders(directory));
+            .and_then(|directory| project?.folders_to_directory(directory));
         (path, directory.is_some(), folders)
     })
     .await
     .map_err(|error| error.to_string())?;
 
-    let destination = {
-        let mut viewers = viewer_windows(app);
-        let Some(requests) = viewers.windows.get_mut(label) else {
-            return Ok(None);
-        };
-        if requests.latest != latest || requests.navigation_source(document_id).is_none() {
-            return Ok(None);
-        }
-        if is_directory || !markdown {
-            return Ok(folders);
-        }
-        match target {
-            LinkTarget::CurrentWindow { position } => OpenDestination::Current(
-                requests.current_request(label, Navigation::FollowLink(position)),
-            ),
-            LinkTarget::NewWindow => OpenDestination::NewWindow(requests.new_window_source(label)),
-        }
-    };
-    destination.open(app, path);
+    if is_directory {
+        return Ok(folders.filter(|_| {
+            viewer_windows(app)
+                .windows
+                .get(label)
+                .is_some_and(|requests| {
+                    requests.latest == latest && requests.navigation_source(document_id).is_some()
+                })
+        }));
+    }
+    if let Some(destination) = destination {
+        destination.open(app, path);
+    }
     Ok(None)
 }
 

@@ -272,9 +272,12 @@ test("shows files while the background scan is running and stops the scan when h
 
 test("reveals linked directories in the Project Sidebar while scanning", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 420 });
+  let releaseEarlierFolders!: () => void;
   let releaseScan!: () => void;
+  const pendingEarlierFolders = new Promise<void>((resolve) => { releaseEarlierFolders = resolve; });
   const pendingBatch = new Promise<void>((resolve) => { releaseScan = resolve; });
-  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => index ? pendingBatch : undefined);
+  await page.exposeFunction("waitForProject", (_projectId: string, index: number) =>
+    index === 0 ? pendingEarlierFolders : pendingBatch);
 
   const index = {
     document: {
@@ -306,13 +309,18 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   const sidebar = page.getByRole("complementary", { name: "Project files" });
   await expect(sidebar).toBeHidden();
   await page.getByRole("link", { name: "Empty folder" }).click();
-  await expect(sidebar.getByText("empty", { exact: true })).toBeVisible();
+  const emptyFolder = sidebar.getByText("empty", { exact: true });
+  await expect(emptyFolder).toBeInViewport();
   await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
   await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
 
+  releaseEarlierFolders();
+  await expect(sidebar.getByText("folder-29", { exact: true })).toBeAttached();
+  await expect(emptyFolder).toBeInViewport();
+
   const parent = sidebar.getByText("z-docs", { exact: true });
   await parent.click();
-  await expect(sidebar.getByText("empty", { exact: true })).toBeHidden();
+  await expect(emptyFolder).toBeHidden();
   await page.getByRole("link", { name: "Guides" }).press("Enter");
   const target = sidebar.getByText("guides", { exact: true });
   await expect(target).toBeInViewport();
