@@ -270,6 +270,49 @@ test("shows files while the background scan is running and stops the scan when h
   await expect(sidebar).toBeHidden();
 });
 
+test("reveals and highlights the open file when showing the Project Sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 420 });
+  let releaseCurrentFile!: () => void;
+  const pendingFile = new Promise<void>((resolve) => { releaseCurrentFile = resolve; });
+  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => index === 1 ? pendingFile : undefined);
+  const index = {
+    document: { id: 1, name: "index.md", text: "# Project index", project: { id: "repo", currentFileId: "index" } },
+    error: null,
+  };
+  const earlierFolders = Array.from({ length: 30 }, (_, index) => ({
+    folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
+    files: [{ name: "Readme.md", id: `readme-${index}` }],
+  }));
+  await serveViewer(page, [index], [], {
+    trackProjectScans: true,
+    projects: { repo: { root: "/repo", name: "repo", batches: [
+      earlierFolders,
+      [{ folders: [{ name: "z-docs", id: "docs" }, { name: "guides", id: "guides" }],
+        files: [{ name: "index.md", id: "index" }, { name: "other.md", id: "other" }] }],
+    ] } },
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await selectContextMenuAction(page, "Show Project Sidebar");
+
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  const file = sidebar.getByRole("button", { name: "index.md" });
+  const closeSidebar = sidebar.getByRole("button", { name: "Hide Project Sidebar" });
+  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await expect(file).toBeHidden();
+  await closeSidebar.focus();
+  releaseCurrentFile();
+  await expect(file).toBeInViewport({ ratio: 1 });
+  await expect(file).toHaveAttribute("aria-current", "page");
+  await expect(file).toHaveCSS("background-color", "rgb(225, 234, 220)");
+  await expect(sidebar.getByRole("button", { name: "other.md" })).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(closeSidebar).toBeFocused();
+
+  await closeSidebar.click();
+  await selectContextMenuAction(page, "Show Project Sidebar");
+  await expect(file).toBeInViewport({ ratio: 1 });
+});
+
 test("reveals linked directories in the Project Sidebar while scanning", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 420 });
   let releaseEarlierFolders!: () => void;
@@ -291,6 +334,7 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   const docs = { name: "z-docs", id: "docs" };
   const empty = { name: "empty", id: "empty" };
   const guides = { name: "guides", id: "guides" };
+  const indexFolder = { name: "a-index", id: "index-folder" };
   const earlierFolders = Array.from({ length: 30 }, (_, index) => ({
     folders: [{ name: `folder-${index}`, id: `folder-${index}` }],
     files: [{ name: "Readme.md", id: `readme-${index}` }],
@@ -300,7 +344,10 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
     trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
       earlierFolders,
-      [{ folders: [docs, guides], files: [{ name: "Guide.md", id: "guide" }] }],
+      [
+        { folders: [docs, guides], files: [{ name: "Guide.md", id: "guide" }] },
+        { folders: [indexFolder], files: [{ name: "index.md", id: "index" }] },
+      ],
     ] } },
   });
   await page.goto("/");
@@ -321,13 +368,25 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   const parent = sidebar.getByText("z-docs", { exact: true });
   await parent.click();
   await expect(emptyFolder).toBeHidden();
-  await page.getByRole("link", { name: "Guides" }).press("Enter");
+  const guideLink = page.getByRole("link", { name: "Guides" });
+  await guideLink.press("Enter");
   const target = sidebar.getByText("guides", { exact: true });
   await expect(target).toBeInViewport();
 
   releaseScan();
+  const currentFile = sidebar.getByRole("button", { name: "index.md" });
+  await expect(currentFile).toBeInViewport({ ratio: 0.98 });
+  await expect(currentFile).toHaveAttribute("aria-current", "page");
+  await expect(target).toBeVisible();
+  await expect(target).not.toBeInViewport();
+  await expect(guideLink).toBeFocused();
+
   await target.click();
   await expect(sidebar.getByRole("button", { name: "Guide.md" })).toBeVisible();
+  await expect(currentFile).not.toBeInViewport();
+  await guideLink.press("Enter");
+  await expect(currentFile).toBeInViewport({ ratio: 0.98 });
+  await expect(guideLink).toBeFocused();
   await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
 });
 

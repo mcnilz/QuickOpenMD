@@ -5,7 +5,7 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import { MarkdownDocument } from "./MarkdownDocument";
 import type { LinkDestination } from "./MarkdownDocument";
 import { ProjectSidebar } from "./ProjectSidebar";
-import type { DocumentProject, ProjectItem } from "./ProjectSidebar";
+import type { DocumentProject, ProjectItem, ProjectSidebarReveal } from "./ProjectSidebar";
 import { selectedMarkdown } from "./markdownSelection";
 
 interface ReadingPosition {
@@ -96,8 +96,7 @@ export function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
-  const [projectSidebarOpen, setProjectSidebarOpen] = useState(false);
-  const [directoryReveal, setDirectoryReveal] = useState<{ documentId: number; folders: ProjectItem[] }>();
+  const [projectSidebar, setProjectSidebar] = useState<{ reveal?: ProjectSidebarReveal }>();
   const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
@@ -121,6 +120,7 @@ export function App() {
       const previous = latestDocument.current;
       if (previous?.id !== next.document?.id) {
         contextMenu.current?.hidePopover();
+        setProjectSidebar((sidebar) => sidebar?.reveal ? {} : sidebar);
         readingPosition.current = next.document?.position ?? null;
       } else if (previous?.text !== next.document?.text) {
         readingPosition.current ??= { scrollTop: reader.current?.scrollTop ?? 0 };
@@ -149,11 +149,12 @@ export function App() {
 
   function toggleProjectSidebar() {
     contextMenu.current?.hidePopover();
-    setProjectSidebarOpen(!projectSidebarOpen);
-    if (projectSidebarOpen) {
+    if (projectSidebar) {
       latestLinkRequest.current += 1;
-      setDirectoryReveal(undefined);
+      setProjectSidebar(undefined);
       reader.current?.focus({ preventScroll: true });
+    } else if (currentDocument) {
+      setProjectSidebar({ reveal: {} });
     }
   }
 
@@ -175,8 +176,7 @@ export function App() {
     const isCurrent = () => latestDocument.current?.id === documentId && latestLinkRequest.current === request;
     void invoke<ProjectItem[] | null>("follow_document_link", { documentId, path, target }).then((folders) => {
       if (!folders || !isCurrent()) return;
-      setDirectoryReveal({ documentId, folders });
-      setProjectSidebarOpen(true);
+      setProjectSidebar({ reveal: { folders } });
     }).catch(() => {
       if (isCurrent()) setConnectionError("Could not follow the link.");
     });
@@ -375,7 +375,7 @@ export function App() {
         </button>
         {documentId !== undefined && (
           <button type="button" onClick={toggleProjectSidebar}>
-            {projectSidebarOpen ? "Hide Project Sidebar" : "Show Project Sidebar"}
+            {projectSidebar ? "Hide Project Sidebar" : "Show Project Sidebar"}
           </button>
         )}
         {canSetFileAssociations && (
@@ -400,10 +400,9 @@ export function App() {
       </div>
 
       <div className="reading-area">
-        {projectSidebarOpen && currentDocument && (
+        {projectSidebar && currentDocument && (
           <ProjectSidebar key={currentDocument.project?.id} project={currentDocument.project}
-            revealedFolders={directoryReveal?.documentId === currentDocument.id ? directoryReveal.folders : undefined}
-            onClose={toggleProjectSidebar} onOpen={openProjectFile} />
+            reveal={projectSidebar.reveal} onClose={toggleProjectSidebar} onOpen={openProjectFile} />
         )}
         <main className="reader" ref={reader} aria-label="Document view" tabIndex={0}
           onPointerOver={(event) => {

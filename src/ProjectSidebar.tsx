@@ -23,46 +23,71 @@ export interface DocumentProject {
   currentFileId: string | null;
 }
 
+export interface ProjectSidebarReveal {
+  folders?: ProjectItem[];
+}
+
 interface ProjectSidebarProps {
   project?: DocumentProject;
-  revealedFolders?: ProjectItem[];
+  reveal?: ProjectSidebarReveal;
   onClose: () => void;
   onOpen: (fileId: string) => void;
 }
 
-export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: ProjectSidebarProps) {
+export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSidebarProps) {
   const [folder, setFolder] = useState<{ root: string; name: string }>();
   const [entries, setEntries] = useState<ProjectEntry[]>([]);
   const [status, setStatus] = useState<"searching" | "finished" | "failed">("searching");
   const tree = useRef<HTMLDivElement>(null);
-  const keepDirectoryInView = useRef(false);
+  const keepRevealInView = useRef(false);
+  const revealedFile = useRef<HTMLButtonElement | null>(null);
   const projectId = project?.id;
+  const currentFileId = project?.currentFileId ?? null;
+  const revealedFolders = reveal?.folders;
   const revealedId = revealedFolders?.at(-1)?.id;
   const revealedParents = useMemo(() => new Set(revealedFolders?.slice(0, -1).map(({ id }) => id)), [revealedFolders]);
+  const currentFileParents = useMemo(() => reveal && currentFileId ? findFileParents(entries, currentFileId) : undefined,
+    [entries, reveal, currentFileId]);
   // The target may be empty or may not have arrived in a scan batch yet.
   const visibleEntries = useMemo(() => revealedId && revealedFolders
     ? mergeFolderFiles(entries, { folders: revealedFolders, files: [] })
     : entries, [entries, revealedFolders, revealedId]);
 
   useLayoutEffect(() => {
+    keepRevealInView.current = Boolean(reveal);
+    revealedFile.current = null;
     const sidebarTree = tree.current;
-    keepDirectoryInView.current = Boolean(revealedId);
     if (!sidebarTree || !revealedFolders) return;
     for (const parent of sidebarTree.querySelectorAll<HTMLDetailsElement>("[data-reveal-parent]")) {
       parent.open = true;
     }
-    if (revealedFolders.length === 0) sidebarTree.scrollTop = 0;
-  }, [revealedFolders, revealedId]);
+  }, [reveal, revealedFolders]);
 
   useLayoutEffect(() => {
-    if (keepDirectoryInView.current) {
-      tree.current?.querySelector("[data-revealed-directory]")
-        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
-  }, [revealedFolders, visibleEntries]);
+    const sidebarTree = tree.current;
+    if (!reveal || !sidebarTree) return;
 
-  function stopFollowingDirectory() {
-    keepDirectoryInView.current = false;
+    const file = sidebarTree.querySelector<HTMLButtonElement>('[aria-current="page"]');
+    const firstFileReveal = file && file !== revealedFile.current;
+    if (firstFileReveal) {
+      for (let parent = file.closest("details"); parent; parent = parent.parentElement?.closest("details") ?? null) {
+        parent.open = true;
+      }
+      revealedFile.current = file;
+    }
+
+    if (keepRevealInView.current) {
+      if (revealedFolders?.length === 0) sidebarTree.scrollTop = 0;
+      sidebarTree.querySelector("[data-revealed-directory]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    // When the two rows cannot fit together, keep the current file visible.
+    if (firstFileReveal || keepRevealInView.current) {
+      file?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [reveal, revealedFolders, visibleEntries, currentFileParents]);
+
+  function stopFollowingReveal() {
+    keepRevealInView.current = false;
   }
 
   useEffect(() => {
@@ -102,8 +127,8 @@ export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: Pr
       {!project && <p role="status">Could not locate the document folder.</p>}
       {visibleEntries.length > 0 && (
         <div className="project-sidebar-tree" ref={tree}
-          onPointerDown={stopFollowingDirectory} onWheel={stopFollowingDirectory} onKeyDown={stopFollowingDirectory}>
-          <ProjectEntries entries={visibleEntries} currentFileId={project?.currentFileId ?? null}
+          onPointerDown={stopFollowingReveal} onWheel={stopFollowingReveal} onKeyDown={stopFollowingReveal}>
+          <ProjectEntries entries={visibleEntries} currentFileId={currentFileId} currentFileParents={currentFileParents}
             revealedId={revealedId} revealedParents={revealedParents} onOpen={onOpen} />
         </div>
       )}
@@ -117,6 +142,20 @@ export function ProjectSidebar({ project, revealedFolders, onClose, onOpen }: Pr
 function sortEntries(left: ProjectEntry, right: ProjectEntry) {
   if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
   return left.name.localeCompare(right.name);
+}
+
+function findFileParents(entries: ProjectEntry[], fileId: string): Set<string> | undefined {
+  for (const entry of entries) {
+    if (entry.kind === "file") {
+      if (entry.id === fileId) return new Set();
+    } else {
+      const parents = findFileParents(entry.children, fileId);
+      if (parents) {
+        parents.add(entry.id);
+        return parents;
+      }
+    }
+  }
 }
 
 function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, depth = 0): ProjectEntry[] {
@@ -140,6 +179,7 @@ function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, de
 
 interface ProjectEntryActions {
   currentFileId: string | null;
+  currentFileParents?: ReadonlySet<string>;
   revealedId?: string;
   revealedParents: ReadonlySet<string>;
   onOpen: ProjectSidebarProps["onOpen"];
@@ -171,7 +211,7 @@ function ProjectDirectory({ entry, ...actions }: {
     <details data-reveal-parent={revealParent || undefined}
       onToggle={(event) => { if (event.currentTarget.open) setVisited(true); }}>
       <summary data-revealed-directory={entry.id === actions.revealedId || undefined}>{entry.name}</summary>
-      {(visited || revealParent) && <ProjectEntries entries={entry.children} {...actions} />}
+      {(visited || revealParent || actions.currentFileParents?.has(entry.id)) && <ProjectEntries entries={entry.children} {...actions} />}
     </details>
   );
 }
