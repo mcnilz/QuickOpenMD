@@ -296,8 +296,29 @@ kbd {
 }
 .git-overview [data-change="deleted"] { background: var(--deletion-color); }
 .markdown-body [data-change]:not(:has([data-change])) {
-  box-shadow: -.45rem 0 0 -.05rem var(--change-color);
-  background-color: color-mix(in srgb, var(--change-color) 9%, transparent);
+  --change-background: color-mix(in srgb, var(--change-color) 9%, transparent);
+
+  &:not(li, p, h1, h2, h3, h4, h5, h6) {
+    box-shadow: -.45rem 0 0 -.05rem var(--change-color);
+    background-color: var(--change-background);
+  }
+
+  &:is(li, p, h1, h2, h3, h4, h5, h6) {
+    position: relative;
+    isolation: isolate;
+
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0 -.5rem 0 -.75rem;
+      z-index: -1;
+      pointer-events: none;
+      border-left: .2rem solid var(--change-color);
+      background: var(--change-background);
+    }
+
+    &:is(li, li > p)::after { left: calc(-1 * var(--list-indent) - .75rem); }
+  }
 }
 .markdown-body tr[data-change] > :first-child {
   box-shadow: inset 4px 0 var(--change-color);
@@ -317,7 +338,7 @@ kbd {
 .markdown-body :is(td, th)[data-deletion]::before { left: 0; top: 0; }
 .markdown-body :is(p, ul, ol, blockquote, pre, .table-scroll) { margin: 0 0 1.1rem; }
 .markdown-body li > :is(ul, ol) { margin-bottom: 0; }
-.markdown-body :is(ul, ol) { padding-inline-start: 1.6rem; }
+.markdown-body :is(ul, ol) { --list-indent: 1.6rem; padding-inline-start: var(--list-indent); }
 .markdown-body li + li { margin-top: .2em; }
 .markdown-body .task-list-item { list-style: none; }
 .markdown-body input[type="checkbox"] { accent-color: var(--accent); }

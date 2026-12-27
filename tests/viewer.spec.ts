@@ -212,6 +212,28 @@ test("toggles Git markers on rendered blocks with YAML line offsets", async ({ p
   await expect(marks).toHaveCount(4);
 });
 
+test("places Git highlights outside list markers without moving wrapped text", async ({ page }) => {
+  const text = "- First item\n- A longer entry that wraps across several lines while keeping the text aligned with the other items in the list.\n- Last item";
+  await page.setViewportSize({ width: 440, height: 360 });
+  await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text }, error: null }], [], {
+    changes: [{ start: 2, end: 2, kind: "modified" }],
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const item = page.locator("article li").nth(1);
+  await expect(item).toHaveAttribute("data-change", "modified");
+  const bounds = await item.boundingBox();
+  const stripe = await item.evaluate(node => {
+    const style = getComputedStyle(node, "::after");
+    return node.getBoundingClientRect().left + parseFloat(style.left) + parseFloat(style.borderLeftWidth);
+  });
+  expect(stripe).toBeGreaterThan(0);
+  expect(stripe).toBeLessThan((await page.locator("article ul").boundingBox())!.x);
+  await selectContextMenuAction(page, "Hide Git Changes");
+  await expect(item).not.toHaveAttribute("data-change");
+  expect(await item.boundingBox()).toEqual(bounds);
+});
+
 test("marks deletion gaps by default at the start, between and inside blocks, and at the end", async ({ page }) => {
   const text = "# Guide\n\nFirst\nsecond\nthird\n\nLast";
   await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text }, error: null }], [], {
