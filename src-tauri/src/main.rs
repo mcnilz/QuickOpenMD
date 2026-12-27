@@ -10,8 +10,9 @@ mod viewer_window;
 
 use documents::{
     MAIN_WINDOW, ViewerWindows, browse_project, choose_markdown, focus_window,
-    follow_document_link, go_back, open_activation, open_drop, open_project_file, read_document,
-    resolve_drop, stop_project_scan, subscribe_to_documents, viewer_windows, watch_documents,
+    follow_document_link, go_back, open_activation, open_drop, open_project_file, project_folder,
+    read_document, refresh_project, resolve_drop, stop_project_scan, subscribe_to_documents,
+    viewer_windows, watch_documents,
 };
 use file_associations::set_file_associations;
 use std::{path::PathBuf, sync::Mutex};
@@ -57,8 +58,10 @@ fn main() {
             choose_markdown,
             follow_document_link,
             browse_project,
+            refresh_project,
             stop_project_scan,
             open_project_file,
+            project_folder,
             external_browser::open_external_url,
             go_back,
             resolve_drop,

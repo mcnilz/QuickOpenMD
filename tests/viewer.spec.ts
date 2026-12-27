@@ -4,8 +4,10 @@ import { expect, test } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
 import type { DocumentView, DropChoice } from "../src/App";
 import type { DiagramRequest, DiagramReply } from "../src/mermaidRenderTypes";
-import type { ProjectFolderFiles } from "../src/ProjectSidebar";
+import type { ProjectItem } from "../src/ProjectSidebar";
 import { serveMermaidRenderer } from "./serve-mermaid-renderer";
+
+interface ProjectFolderFiles { folders: ProjectItem[]; files: ProjectItem[] }
 
 async function serveViewer(
   page: Page,
@@ -18,7 +20,7 @@ async function serveViewer(
     drops?: { choice: DropChoice; view: DocumentView }[];
     projects?: Record<string, { root: string; name: string; batches: ProjectFolderFiles[][] }>;
     projectFiles?: Record<string, DocumentView>;
-    trackProjectScans?: boolean;
+    pollGit?: boolean;
   } = {},
   canSetFileAssociations = true,
   renderOverride?: (request: DiagramRequest) => Promise<DiagramReply>,
@@ -63,6 +65,7 @@ async function serveViewer(
           const navigation = ${JSON.stringify(navigation)};
           const readingPositions = [];
           let publish;
+          const projects = new Map();
           mockIPC((command, args) => {
             if (command === "subscribe_to_documents") {
               publish = (view) => args.channel.onmessage(view);
@@ -84,15 +87,29 @@ async function serveViewer(
             } else if (command === "browse_project") {
               const project = navigation.projects?.[args.projectId];
               if (!project) return false;
-              args.channel.onmessage({ kind: "started", root: project.root, name: project.name });
-              void (async () => {
-                for (const [index, groups] of project.batches.entries()) {
-                  if (navigation.trackProjectScans) await window.waitForProject(args.projectId, index);
-                  args.channel.onmessage({ kind: "found", groups });
-                }
-                args.channel.onmessage({ kind: "finished" });
-              })();
+              projects.set(args.channel.id, { project, id: args.projectId });
+              window.projectChanged = () => args.channel.onmessage({ kind: "changed" });
+              args.channel.onmessage({ kind: "started", root: project.root, name: project.name, pollGit: navigation.pollGit });
               return true;
+            } else if (command === "project_folder") {
+              const {project, id} = projects.get(args.channelId);
+              return (async () => {
+                await window.folderAction?.(args.folderId, args.open);
+                if (!args.open) return null;
+                await window.waitForProject?.(id, args.folderId);
+                const directories = new Map();
+                const files = [];
+                for (const {folders, files: items} of project.batches.flat()) {
+                  const level = args.folderId ? folders.findIndex(f => f.id === args.folderId) + 1 : 0;
+                  if (args.folderId && !level) continue;
+                  const child = folders[level];
+                  if (child) directories.set(child.id, child);
+                  else files.push(...items);
+                }
+                return { directories: [...directories.values()], files: await window.folderFiles?.(args.folderId) ?? files, watching: true };
+              })();
+            } else if (command === "refresh_project") {
+              return window.readGit?.() ?? null;
             } else if (command === "stop_project_scan") {
               return window.recordStoppedScan?.(args.channelId);
             } else if (command === "open_project_file") {
@@ -175,13 +192,12 @@ const sidebarFillerFolders: ProjectFolderFiles[] = Array.from({ length: 30 }, (_
 
 test("keeps the tree open within a project and reloads it when the project changes", async ({ page }) => {
   const scans: string[] = [];
-  await page.exposeFunction("waitForProject", (projectId: string) => { scans.push(projectId); });
+  await page.exposeFunction("waitForProject", (projectId: string, folder: string) => { if (!folder) scans.push(projectId); });
   const index = { document: { id: 1, name: "index.md", text: "# Project index", project: { id: "manual", currentFileId: "index" } }, error: null };
   const guide = { document: { id: 2, name: "Guide.MARKDOWN", text: "# User guide", project: { id: "manual", currentFileId: "guide" } }, error: null };
   const outside = { document: { id: 3, name: "outside.md", text: "# Outside Git", project: { id: "standalone", currentFileId: "outside-file" } }, error: null };
   const other = { document: { id: 4, name: "other.md", text: "# Another project", project: { id: "other", currentFileId: "other-file" } }, error: null };
   await serveViewer(page, [index, other, outside], [], {
-    trackProjectScans: true,
     projects: {
       manual: { root: "/manual", name: "manual", batches: [[{
         folders: [{ name: "section", id: "section" }, { name: "docs", id: "docs" }],
@@ -232,18 +248,16 @@ test("keeps the tree open within a project and reloads it when the project chang
   expect(scans).toEqual(["manual", "other", "standalone"]);
 });
 
-test("shows files while the background scan is running and stops the scan when hidden", async ({ page }) => {
-  let releaseNestedFiles!: () => void;
-  let releaseLastFiles!: () => void;
-  const nestedFiles = new Promise<void>((resolve) => { releaseNestedFiles = resolve; });
-  const lastFiles = new Promise<void>((resolve) => { releaseLastFiles = resolve; });
+test("loads only expanded directories and releases the whole branch on collapse", async ({ page }) => {
+  const calls: string[] = [];
   const stopped: number[] = [];
-  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => [undefined, nestedFiles, lastFiles][index]);
+  await page.exposeFunction("folderAction", (id: string, open: boolean) => {
+    calls.push((open ? "+" : "-") + id);
+  });
   await page.exposeFunction("recordStoppedScan", (id: number) => { stopped.push(id); });
   const index = { document: { id: 1, name: "index.md", text: "# Index", project: { id: "repo", currentFileId: "index" } }, error: null };
   const guide = { document: { id: 2, name: "Guide.md", text: "# Package guide", project: { id: "repo", currentFileId: "guide" } }, error: null };
   await serveViewer(page, [index], [], {
-    trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
       [{ folders: [], files: [{ name: "index.md", id: "index" }] }],
       [{ folders: [{ name: "node_modules", id: "modules" }, { name: "package", id: "package" }], files: [{ name: "Guide.md", id: "guide" }] }],
@@ -258,34 +272,135 @@ test("shows files while the background scan is running and stops the scan when h
   const sidebar = page.getByRole("complementary", { name: "Project files" });
   const modules = sidebar.getByText("node_modules", { exact: true });
   await expect(sidebar.getByRole("button", { name: "index.md" })).toBeVisible();
-  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
-  await expect(modules).toHaveCount(0);
-  releaseNestedFiles();
+  expect(calls).toEqual(["+"]);
   await expect(modules).toBeVisible();
   await modules.click();
+  await expect(sidebar.getByText("Late.md")).toBeVisible();
+  expect(calls).toEqual(["+", "+modules"]);
   await sidebar.getByText("package", { exact: true }).click();
   const file = sidebar.getByRole("button", { name: "Guide.md" });
   await file.click();
   await expect(page.getByRole("heading", { name: "Package guide" })).toBeVisible();
   await expect(file).toHaveAttribute("aria-current", "page");
-  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await modules.click();
+  await expect.poll(() => calls.slice(3).sort()).toEqual(["-modules", "-package"]);
+  await expect(file).toHaveCount(0);
+  await modules.click();
+  await expect(sidebar.getByText("Late.md")).toBeVisible();
+  expect(calls.at(-1)).toBe("+modules");
   await sidebar.getByRole("button", { name: "Hide Project Sidebar" }).click();
   await expect.poll(() => stopped.length).toBe(1);
-  releaseLastFiles();
   await expect(sidebar).toBeHidden();
+});
+
+test("shows both Git marks on collapsed parent folders and clears them after a commit", async ({ page }) => {
+  const folders = [{ id: "docs", name: "docs" }, { id: "guides", name: "guides" }];
+  const files = [{ id: "draft", name: "draft.md" }, { id: "guide", name: "guide.md" }];
+  let marks: Record<string, string> = { "": "both", docs: "both", guides: "both", draft: "new", guide: "modified" };
+  await page.exposeFunction("readGit", () => ({ marks, folders: [] }));
+  await serveViewer(page, [{
+    document: { id: 1, name: "index.md", text: "# Project", project: { id: "repo", currentFileId: "index" } },
+    error: null,
+  }], [], { projects: { repo: { root: "/repo", name: "repo", batches: [[{ folders, files }]] } } });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await selectContextMenuAction(page, "Show Project Sidebar");
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  const parent = sidebar.locator("summary").first();
+  await expect(parent).toHaveText("docs");
+  await expect(parent).toHaveCSS("color", "rgb(112, 66, 154)");
+  await expect(sidebar.getByRole("heading")).toHaveAttribute("title", "/repo\nContains new and modified files in Git");
+  await expect(sidebar.locator("details[open]")).toHaveCount(0);
+  await parent.click();
+  const child = sidebar.locator("summary", { hasText: "guides" });
+  await expect(child).toHaveCSS("color", "rgb(112, 66, 154)");
+  await child.click();
+  await expect(sidebar.getByRole("button", { name: "draft.md", exact: true })).toHaveCSS("color", "rgb(25, 101, 55)");
+  await expect(sidebar.getByRole("button", { name: "guide.md", exact: true })).toHaveCSS("color", "rgb(136, 80, 0)");
+  marks = {};
+  await page.evaluate("projectChanged()");
+  await expect(sidebar.locator("[data-git]")).toHaveCount(0);
+  await expect(sidebar.locator("details[open]")).toHaveCount(2);
+});
+
+test("refreshes collapsed folder colors without reading their contents on Linux", async ({ page }) => {
+  const reads: string[] = [];
+  let calls = 0;
+  await page.exposeFunction("folderAction", (id: string) => { reads.push(id); });
+  await page.exposeFunction("readGit", () => ({
+    marks: ++calls === 1 ? {} : { docs: "modified" }, folders: [],
+  }));
+  await page.clock.install();
+  await serveViewer(page, [{
+    document: { id: 1, name: "index.md", text: "# Project", project: { id: "repo", currentFileId: "index" } },
+    error: null,
+  }], [], { pollGit: true, projects: { repo: { root: "/repo", name: "repo", batches: [[{
+    folders: [{ id: "docs", name: "docs" }], files: [{ id: "nested", name: "nested.md" }],
+  }]] } } });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await selectContextMenuAction(page, "Show Project Sidebar");
+  const folder = page.getByText("docs", { exact: true });
+  await expect(folder).toBeVisible();
+  await page.clock.fastForward(4500);
+  await expect(folder).toHaveAttribute("data-git", "modified");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.clock.fastForward(30000);
+  expect(calls).toBe(2);
+  expect(reads).toEqual([""]);
+});
+
+test("refreshes Git marks only while the project sidebar is active", async ({ page }) => {
+  const group = { folders: [], files: [{ id: "index", name: "index.md" }] };
+  let calls = 0;
+  await page.exposeFunction("readGit", () => {
+    calls++;
+    if (calls === 1) return { marks: { index: "modified" }, folders: [] };
+    if (calls === 2) return { marks: { draft: "new" }, folders: [""] };
+    return { marks: {}, folders: [""] };
+  });
+  await page.exposeFunction("folderFiles", () => {
+    return calls === 2 ? [...group.files, { id: "draft", name: "draft.md" }] : group.files;
+  });
+  await page.clock.install();
+  await serveViewer(page, [{
+    document: { id: 1, name: "index.md", text: "# Project", project: { id: "repo", currentFileId: "index" } },
+    error: null,
+  }], [], { projects: { repo: { root: "/repo", name: "repo", batches: [[group]] } } });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await selectContextMenuAction(page, "Show Project Sidebar");
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  const index = sidebar.getByRole("button", { name: "index.md", exact: true });
+  await expect(index).toHaveText("index.md");
+  await expect(index).toHaveAccessibleDescription("Modified in Git");
+  await page.clock.fastForward(15000);
+  expect(calls).toBe(1);
+  await page.evaluate("projectChanged(); projectChanged()");
+  await page.clock.fastForward(4900);
+  await expect(sidebar.getByText("draft.md", { exact: true })).toHaveAccessibleDescription("New in Git");
+  await expect(index).not.toHaveAttribute("data-git");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.evaluate("projectChanged()");
+  await page.clock.fastForward(15000);
+  expect(calls).toBe(2);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(sidebar.getByText("draft.md")).toHaveCount(0);
+  await sidebar.getByRole("button", { name: "Hide Project Sidebar" }).click();
+  await page.clock.fastForward(15000);
+  expect(calls).toBe(3);
 });
 
 test("reveals and highlights the open file when showing the Project Sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 420 });
   let releaseCurrentFile!: () => void;
   const pendingFile = new Promise<void>((resolve) => { releaseCurrentFile = resolve; });
-  await page.exposeFunction("waitForProject", (_projectId: string, index: number) => index === 1 ? pendingFile : undefined);
+  await page.exposeFunction("waitForProject", (_projectId: string, folder: string) => folder === "guides" ? pendingFile : undefined);
   const index = {
-    document: { id: 1, name: "index.md", text: "# Project index", project: { id: "repo", currentFileId: "index" } },
+    document: { id: 1, name: "index.md", text: "# Project index", project: { id: "repo", currentFileId: "index", currentFolderIds: ["docs", "guides"] } },
     error: null,
   };
   await serveViewer(page, [index], [], {
-    trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
       sidebarFillerFolders,
       [{ folders: [{ name: "z-docs", id: "docs" }, { name: "guides", id: "guides" }],
@@ -299,7 +414,7 @@ test("reveals and highlights the open file when showing the Project Sidebar", as
   const sidebar = page.getByRole("complementary", { name: "Project files" });
   const file = sidebar.getByRole("button", { name: "index.md" });
   const closeSidebar = sidebar.getByRole("button", { name: "Hide Project Sidebar" });
-  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
+  await expect(sidebar.getByRole("status")).toHaveText("Loading folder…");
   await expect(file).toBeHidden();
   await closeSidebar.focus();
   releaseCurrentFile();
@@ -314,21 +429,14 @@ test("reveals and highlights the open file when showing the Project Sidebar", as
   await expect(file).toBeInViewport({ ratio: 1 });
 });
 
-test("reveals linked directories in the Project Sidebar while scanning", async ({ page }) => {
+test("reveals linked directories in the lazy Project Sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 420 });
-  let releaseEarlierFolders!: () => void;
-  let releaseScan!: () => void;
-  const pendingEarlierFolders = new Promise<void>((resolve) => { releaseEarlierFolders = resolve; });
-  const pendingBatch = new Promise<void>((resolve) => { releaseScan = resolve; });
-  await page.exposeFunction("waitForProject", (_projectId: string, index: number) =>
-    index === 0 ? pendingEarlierFolders : pendingBatch);
-
   const index = {
     document: {
       id: 1,
       name: "index.md",
       text: "# Project index\n\n[Empty folder](z-docs/empty/) and [Guides](z-docs/guides)",
-      project: { id: "repo", currentFileId: "index" },
+      project: { id: "repo", currentFileId: "index", currentFolderIds: ["index-folder"] },
     },
     error: null,
   };
@@ -338,10 +446,10 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   const indexFolder = { name: "a-index", id: "index-folder" };
   await serveViewer(page, [index], [], {
     directoryLinks: { "z-docs/empty/": [docs, empty], "z-docs/guides": [docs, guides] },
-    trackProjectScans: true,
     projects: { repo: { root: "/repo", name: "repo", batches: [
       sidebarFillerFolders,
       [
+        { folders: [docs, empty], files: [] },
         { folders: [docs, guides], files: [{ name: "Guide.md", id: "guide" }] },
         { folders: [indexFolder], files: [{ name: "index.md", id: "index" }] },
       ],
@@ -354,23 +462,16 @@ test("reveals linked directories in the Project Sidebar while scanning", async (
   await expect(sidebar).toBeHidden();
   await page.getByRole("link", { name: "Empty folder" }).click();
   const emptyFolder = sidebar.getByText("empty", { exact: true });
-  await expect(emptyFolder).toBeInViewport();
-  await expect(sidebar.getByRole("status")).toHaveText("Finding project files…");
-  await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
-
-  releaseEarlierFolders();
+  await expect(emptyFolder).toBeAttached();
   await expect(sidebar.getByText("folder-29", { exact: true })).toBeAttached();
-  await expect(emptyFolder).toBeInViewport();
-
+  await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
   const parent = sidebar.getByText("z-docs", { exact: true });
   await parent.click();
   await expect(emptyFolder).toBeHidden();
   const guideLink = page.getByRole("link", { name: "Guides" });
   await guideLink.press("Enter");
   const target = sidebar.getByText("guides", { exact: true });
-  await expect(target).toBeInViewport();
-
-  releaseScan();
+  await expect(target).toBeVisible();
   const currentFile = sidebar.getByRole("button", { name: "index.md" });
   await expect(currentFile).toBeInViewport({ ratio: 0.98 });
   await expect(currentFile).toHaveAttribute("aria-current", "page");

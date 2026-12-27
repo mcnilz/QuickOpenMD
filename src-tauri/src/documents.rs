@@ -1,6 +1,7 @@
 use crate::document_watcher::{DocumentWatch, DocumentWatcher};
 use crate::project_sidebar::{
-    ProjectFile, ProjectItem, ProjectLocation, ProjectScanEvent, scan_project,
+    Changes, FolderView, ProjectItem, ProjectLocation, ProjectScanEvent, ProjectTree,
+    ProjectUpdate, git_marks, watch_project,
 };
 use crate::viewer_window::build_viewer;
 use serde::Serialize;
@@ -311,7 +312,6 @@ struct OpenRequests {
     history: Vec<HistoryEntry>,
     prompt: Option<OpenPrompt>,
     active_document: Option<ActiveDocument>,
-    project_paths: HashMap<String, ProjectFile>,
     project_scan: Option<ProjectScan>,
     error: Option<String>,
     subscriber: Option<Channel<DocumentView>>,
@@ -319,6 +319,9 @@ struct OpenRequests {
 }
 
 struct ProjectScan {
+    changes: Arc<Mutex<Changes>>,
+    tree: Option<Arc<Mutex<ProjectTree>>>,
+    marks: HashMap<String, &'static str>,
     channel_id: u32,
     cancelled: Arc<AtomicBool>,
 }
@@ -448,7 +451,6 @@ impl OpenRequests {
                     != project.as_ref().map(|project| &project.id)
                 {
                     self.project_scan = None;
-                    self.project_paths.clear();
                 }
                 let active = self.active_document.insert(ActiveDocument {
                     path,
@@ -685,7 +687,7 @@ pub(crate) fn browse_project(
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let root = {
+    let (root, changes) = {
         let mut viewers = viewer_windows(&app);
         let Some(requests) = viewers.windows.get_mut(&label) else {
             return false;
@@ -697,50 +699,107 @@ pub(crate) fn browse_project(
             return false;
         };
         let root = project.root.clone();
+        let changes = Arc::default();
         requests.project_scan = Some(ProjectScan {
+            changes: Arc::clone(&changes),
+            tree: None,
+            marks: HashMap::new(),
             channel_id: channel.id(),
             cancelled: Arc::clone(&cancelled),
         });
-        requests.project_paths.clear();
-        root
+
+        (root, changes)
     };
 
     tauri::async_runtime::spawn_blocking(move || {
-        if cancelled.load(Ordering::Relaxed)
-            || channel.send(ProjectScanEvent::started(&root)).is_err()
+        let events = channel.clone();
+        let watcher = watch_project(&root, changes, move || {
+            let _ = events.send(ProjectScanEvent::Changed);
+        })
+        .ok();
+        let tree = ProjectTree::new(root, watcher, cfg!(windows));
+        let started = tree.started();
         {
-            return;
+            let mut viewers = viewer_windows(&app);
+            let Some(scan) = viewers
+                .windows
+                .get_mut(&label)
+                .and_then(|requests| requests.project_scan.as_mut())
+                .filter(|scan| Arc::ptr_eq(&scan.cancelled, &cancelled))
+            else {
+                return;
+            };
+            scan.tree = Some(Arc::new(Mutex::new(tree)));
         }
-        let result = scan_project(&root, &cancelled, |batch| {
-            {
-                let mut viewers = viewer_windows(&app);
-                let Some(requests) = viewers.windows.get_mut(&label) else {
-                    return false;
-                };
-                if !requests
-                    .project_scan
-                    .as_ref()
-                    .is_some_and(|scan| Arc::ptr_eq(&scan.cancelled, &cancelled))
-                {
-                    return false;
-                }
-                requests.project_paths.extend(batch.paths);
-            }
-            channel
-                .send(ProjectScanEvent::Found {
-                    groups: batch.groups,
-                })
-                .is_ok()
-        });
-        if !cancelled.load(Ordering::Relaxed) {
-            let _ = channel.send(if result.is_ok() {
-                ProjectScanEvent::Finished
-            } else {
-                ProjectScanEvent::Failed
-            });
-        }
+        let _ = channel.send(started);
     });
     true
+}
+
+#[tauri::command]
+pub(crate) async fn project_folder(
+    window: WebviewWindow,
+    channel_id: u32,
+    folder_id: String,
+    open: bool,
+) -> Option<FolderView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tree = {
+            let viewers = viewer_windows(window.app_handle());
+            let scan = viewers.windows.get(window.label())?.project_scan.as_ref()?;
+            if scan.channel_id != channel_id {
+                return None;
+            }
+            Arc::clone(scan.tree.as_ref()?)
+        };
+        let mut tree = tree.lock().unwrap();
+        if open {
+            tree.load(folder_id).ok()
+        } else {
+            tree.close(&folder_id);
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_project(
+    window: WebviewWindow,
+    channel_id: u32,
+    force: bool,
+) -> Option<ProjectUpdate> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, changes, cancelled) = {
+            let viewers = viewer_windows(window.app_handle());
+            let requests = viewers.windows.get(window.label())?;
+            let scan = requests
+                .project_scan
+                .as_ref()
+                .filter(|s| s.channel_id == channel_id)?;
+            let root = requests.active_project()?.root.clone();
+            let changes = std::mem::take(&mut *scan.changes.lock().unwrap());
+            (root, changes, Arc::clone(&scan.cancelled))
+        };
+        let folders = changes.folders(&root);
+        let marks = (force || changes.git || !changes.paths.is_empty()).then(|| git_marks(&root));
+        let mut viewers = viewer_windows(window.app_handle());
+        let requests = viewers.windows.get_mut(window.label())?;
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let scan = requests.project_scan.as_mut()?;
+        let marks = marks.filter(|marks| *marks != scan.marks);
+        if let Some(new_marks) = &marks {
+            scan.marks.clone_from(new_marks);
+        }
+        Some(ProjectUpdate { marks, folders })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -753,7 +812,6 @@ pub(crate) fn stop_project_scan(window: WebviewWindow, channel_id: u32) {
             .is_some_and(|scan| scan.channel_id == channel_id)
     {
         requests.project_scan = None;
-        requests.project_paths.clear();
     }
 }
 
@@ -766,7 +824,7 @@ pub(crate) fn open_project_file(
 ) -> Result<(), String> {
     let app = window.app_handle().clone();
     let label = window.label();
-    let (request, file) = {
+    let (request, tree) = {
         let mut viewers = viewer_windows(&app);
         let Some(requests) = viewers.windows.get_mut(label) else {
             return Ok(());
@@ -774,15 +832,22 @@ pub(crate) fn open_project_file(
         if requests.navigation_source(document_id).is_none() {
             return Ok(());
         }
-        let file = requests
-            .project_paths
-            .get(&file_id)
-            .cloned()
+        let tree = requests
+            .project_scan
+            .as_ref()
+            .and_then(|scan| scan.tree.clone())
             .ok_or(PROJECT_FILE_UNAVAILABLE)?;
         let request = requests.current_request(label, Navigation::FollowLink(position));
-        (request, file)
+        (request, tree)
     };
     tauri::async_runtime::spawn_blocking(move || {
+        let file = tree.lock().unwrap().file(&file_id);
+        let Some(file) = file else {
+            if let Some(requests) = viewer_windows(&app).pending_request(&request) {
+                requests.finish(request.id, Err(PROJECT_FILE_UNAVAILABLE.into()), None);
+            }
+            return;
+        };
         let path = DocumentPath::new(file.requested);
         // A file or its enclosing directory may have been replaced by a link since the scan.
         if path.canonical.as_ref() == Some(&file.canonical) && file.canonical.is_file() {

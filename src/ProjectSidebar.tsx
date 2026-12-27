@@ -1,26 +1,28 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 export interface ProjectItem { id: string; name: string }
 
-type ProjectEntry = ProjectItem & (
-  { kind: "directory"; children: ProjectEntry[] } | { kind: "file" }
-);
-
-export interface ProjectFolderFiles {
-  folders: ProjectItem[];
+interface FolderView {
+  directories: ProjectItem[];
   files: ProjectItem[];
+  watching: boolean;
 }
 
-export type ProjectScanEvent =
-  | { kind: "started"; root: string; name: string }
-  | { kind: "found"; groups: ProjectFolderFiles[] }
-  | { kind: "finished" }
-  | { kind: "failed" };
+type GitMarks = Record<string, "new" | "modified" | "both">;
+interface ProjectUpdate {
+  marks: GitMarks | null;
+  folders: string[] | null;
+}
+
+type ProjectScanEvent =
+  | { kind: "started"; root: string; name: string; pollGit: boolean }
+  | { kind: "changed" };
 
 export interface DocumentProject {
   id: string;
   currentFileId: string | null;
+  currentFolderIds?: string[];
 }
 
 export type ProjectSidebarReveal = { kind: "current-file" } | { kind: "directory-link"; folders: ProjectItem[] };
@@ -33,62 +35,30 @@ interface ProjectSidebarProps {
 }
 
 export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSidebarProps) {
-  const [folder, setFolder] = useState<{ root: string; name: string }>();
-  const [entries, setEntries] = useState<ProjectEntry[]>([]);
-  const [status, setStatus] = useState<"searching" | "finished" | "failed">("searching");
-  const [currentFileFolders, setCurrentFileFolders] = useState<ProjectItem[]>();
-  const fileFoldersById = useRef(new Map<string, ProjectItem[]>());
+  const [folder, setFolder] = useState<{ root: string; name: string; session: Session }>();
+  const [marks, setMarks] = useState<GitMarks>({});
+  const [failed, setFailed] = useState(false);
   const tree = useRef<HTMLDivElement>(null);
   const keepRevealInView = useRef(false);
-  const revealedFile = useRef<HTMLButtonElement | null>(null);
   const projectId = project?.id;
-  const currentFileId = project?.currentFileId ?? null;
-  const revealedFolders = reveal?.kind === "directory-link" ? reveal.folders : undefined;
-  const revealedId = revealedFolders?.at(-1)?.id;
-  const revealedParents = useMemo(() => new Set(revealedFolders?.slice(0, -1).map(({ id }) => id)), [revealedFolders]);
-  const currentFileParents = useMemo(() => new Set(currentFileFolders?.map(({ id }) => id)), [currentFileFolders]);
-  // The target may be empty or may not have arrived in a scan batch yet.
-  const visibleEntries = useMemo(() => revealedId && revealedFolders
-    ? mergeFolderFiles(entries, { folders: revealedFolders, files: [] })
-    : entries, [entries, revealedFolders, revealedId]);
+  const linked = reveal?.kind === "directory-link" ? reveal.folders : undefined;
+  const parents = useMemo(() => new Set(reveal ? [
+    ...project?.currentFolderIds ?? [],
+    ...linked?.slice(0, -1).map(({ id }) => id) ?? [],
+  ] : []), [project, reveal, linked]);
 
-  useLayoutEffect(() => {
-    const folders = reveal && currentFileId !== null ? fileFoldersById.current.get(currentFileId) : undefined;
-    if (folders !== currentFileFolders) setCurrentFileFolders(folders);
-  }, [entries, reveal, currentFileId, currentFileFolders]);
+  const scrollToReveal = useCallback(() => {
+    const sidebar = tree.current;
+    if (!sidebar || !keepRevealInView.current) return;
+    if (linked?.length === 0) sidebar.scrollTop = 0;
+    sidebar.querySelector("[data-revealed-directory]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    sidebar.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [linked]);
 
   useLayoutEffect(() => {
     keepRevealInView.current = Boolean(reveal);
-    revealedFile.current = null;
-    const sidebarTree = tree.current;
-    if (!sidebarTree || !revealedFolders) return;
-    for (const parent of sidebarTree.querySelectorAll<HTMLDetailsElement>("[data-reveal-parent]")) {
-      parent.open = true;
-    }
-  }, [reveal, revealedFolders]);
-
-  useLayoutEffect(() => {
-    const sidebarTree = tree.current;
-    if (!reveal || !sidebarTree) return;
-
-    const file = sidebarTree.querySelector<HTMLButtonElement>('[aria-current="page"]');
-    const firstFileReveal = file && file !== revealedFile.current;
-    if (firstFileReveal) {
-      for (let parent = file.closest("details"); parent; parent = parent.parentElement?.closest("details") ?? null) {
-        parent.open = true;
-      }
-      revealedFile.current = file;
-    }
-
-    if (keepRevealInView.current) {
-      if (revealedFolders?.length === 0) sidebarTree.scrollTop = 0;
-      sidebarTree.querySelector("[data-revealed-directory]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
-    // When the two rows cannot fit together, keep the current file visible.
-    if (firstFileReveal || keepRevealInView.current) {
-      file?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
-  }, [reveal, revealedFolders, visibleEntries, currentFileParents]);
+    scrollToReveal();
+  }, [reveal, scrollToReveal]);
 
   function stopFollowingReveal() {
     keepRevealInView.current = false;
@@ -97,30 +67,23 @@ export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSide
   useEffect(() => {
     if (projectId === undefined) return;
     let active = true;
+    let session: Session | undefined;
     const channel = new Channel<ProjectScanEvent>((event) => {
       if (!active) return;
-      switch (event.kind) {
-        case "started":
-          setFolder({ root: event.root, name: event.name });
-          break;
-        case "found":
-          for (const { folders, files } of event.groups) {
-            for (const file of files) fileFoldersById.current.set(file.id, folders);
-          }
-          setEntries((current) => event.groups.reduce((next, group) => mergeFolderFiles(next, group), current));
-          break;
-        case "finished":
-        case "failed":
-          setStatus(event.kind);
-          break;
+      if (event.kind === "started") {
+        session = projectSession(channel.id, event, setMarks);
+        setFolder({ root: event.root, name: event.name, session });
+      } else {
+        session?.changed();
       }
     });
     void invoke<boolean>("browse_project", { projectId, channel }).then(
-      (started) => { if (!started && active) setStatus("failed"); },
-      () => { if (active) setStatus("failed"); },
+      (started) => { if (!started && active) setFailed(true); },
+      () => { if (active) setFailed(true); },
     );
     return () => {
       active = false;
+      session?.stop();
       void invoke("stop_project_scan", { channelId: channel.id }).catch(() => undefined);
     };
   }, [projectId]);
@@ -128,83 +91,208 @@ export function ProjectSidebar({ project, reveal, onClose, onOpen }: ProjectSide
   return (
     <aside className="project-sidebar" aria-label="Project files">
       <div className="project-sidebar-header">
-        <h2 title={folder?.root}>{folder?.name ?? "Project files"}</h2>
+        <h2 {...gitAttributes(marks[""], folder?.root)}>{folder?.name ?? "Project files"}</h2>
         <button type="button" title="Hide Project Sidebar" aria-label="Hide Project Sidebar" onClick={onClose}>×</button>
       </div>
       {!project && <p role="status">Could not locate the document folder.</p>}
-      {visibleEntries.length > 0 && (
+      {failed && <p role="alert">Could not open the project folder.</p>}
+      {folder && (
         <div className="project-sidebar-tree" ref={tree}
           onPointerDown={stopFollowingReveal} onWheel={stopFollowingReveal} onKeyDown={stopFollowingReveal}>
-          <ProjectEntries entries={visibleEntries} currentFileId={currentFileId} currentFileParents={currentFileParents}
-            revealedId={revealedId} revealedParents={revealedParents} onOpen={onOpen} />
+          <FolderContents id="" session={folder.session} marks={marks} currentFileId={project?.currentFileId}
+            parents={parents} linkedId={linked?.at(-1)?.id} onOpen={onOpen} onLoaded={scrollToReveal} />
         </div>
       )}
-      {project && status === "searching" && <p role="status">Finding project files…</p>}
-      {status === "failed" && <p role="alert">Could not finish scanning the project files.</p>}
-      {status === "finished" && entries.length === 0 && <p role="status">No Markdown files found.</p>}
     </aside>
   );
 }
 
-function sortEntries(left: ProjectEntry, right: ProjectEntry) {
-  if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
-  return left.name.localeCompare(right.name);
-}
+type Session = ReturnType<typeof projectSession>;
 
-function mergeFolderFiles(entries: ProjectEntry[], group: ProjectFolderFiles, depth = 0): ProjectEntry[] {
-  const { folders, files } = group;
-  const folder = folders[depth];
-  if (!folder) {
-    return entries.concat(files.map<ProjectEntry>((file) => ({ ...file, kind: "file" }))).sort(sortEntries);
+function projectSession(channelId: number, options: Extract<ProjectScanEvent, { kind: "started" }>,
+  setMarks: (marks: GitMarks) => void) {
+  const folders = new Map<string, () => void>();
+  const fallback = new Set<string>();
+  let queue = Promise.resolve();
+  let timer: number | undefined;
+  let polling: number | undefined;
+  let pending = false;
+  let dirty = false;
+  let force = false;
+  let focused = false;
+  let stopped = false;
+
+  // Serialize subscription changes so a late close cannot remove a reopened watch.
+  function subscribe(id: string, render: (view: FolderView | null) => void) {
+    let queued = false;
+    function load() {
+      if (queued) return;
+      queued = true;
+      queue = queue.then(async () => {
+        queued = false;
+        if (stopped || folders.get(id) !== load) return;
+        const view = await invoke<FolderView | null>("project_folder", { channelId, folderId: id, open: true })
+          .catch(() => null);
+        if (stopped || folders.get(id) !== load) return;
+        if (view?.watching) fallback.delete(id);
+        else fallback.add(id);
+        updatePolling();
+        render(view);
+      });
+    }
+    folders.set(id, load);
+    load();
+    return () => {
+      folders.delete(id);
+      fallback.delete(id);
+      updatePolling();
+      queue = queue.then(async () => {
+        if (!stopped) await invoke("project_folder", { channelId, folderId: id, open: false }).catch(() => undefined);
+      });
+    };
   }
 
-  const next = entries.slice();
-  const index = next.findIndex((entry) => entry.id === folder.id);
-  const old = next[index];
-  const children = mergeFolderFiles(old?.kind === "directory" ? old.children : [], group, depth + 1);
-  const directory: ProjectEntry = { ...folder, kind: "directory", children };
-  if (index >= 0) {
-    next[index] = directory;
-    return next;
+  function updatePolling() {
+    const needed = focused && (options.pollGit || fallback.size > 0);
+    if (!needed) {
+      window.clearInterval(polling);
+      polling = undefined;
+    } else if (polling === undefined) {
+      polling = window.setInterval(() => {
+        for (const id of fallback) folders.get(id)?.();
+        force = true;
+        void refresh();
+      }, 4000);
+    }
   }
-  return next.concat(directory).sort(sortEntries);
+
+  function changed() {
+    dirty = true;
+    if (focused && !pending && timer === undefined) timer = window.setTimeout(refresh, 300);
+  }
+
+  async function refresh() {
+    window.clearTimeout(timer);
+    timer = undefined;
+    if (pending || !focused) return;
+    pending = true;
+    dirty = false;
+    const request = invoke<ProjectUpdate | null>("refresh_project", { channelId, force });
+    force = false;
+    try {
+      const update = await request;
+      if (!stopped && update) {
+        if (update.marks) setMarks(update.marks);
+        for (const id of update.folders ?? folders.keys()) folders.get(id)?.();
+      }
+    } catch {
+      force = true;
+    } finally {
+      pending = false;
+      if (dirty || force) changed();
+    }
+  }
+
+  function pause() {
+    focused = false;
+    window.clearTimeout(timer);
+    timer = undefined;
+    updatePolling();
+  }
+  function resume() {
+    if (document.hidden || !document.hasFocus()) return pause();
+    if (focused) return;
+    focused = force = true;
+    for (const id of fallback) folders.get(id)?.();
+    updatePolling();
+    void refresh();
+  }
+  window.addEventListener("focus", resume);
+  window.addEventListener("blur", pause);
+  document.addEventListener("visibilitychange", resume);
+  resume();
+  return {
+    subscribe, changed,
+    stop() {
+      stopped = true;
+      pause();
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("blur", pause);
+      document.removeEventListener("visibilitychange", resume);
+    },
+  };
 }
 
-interface ProjectEntryActions {
-  currentFileId: string | null;
-  currentFileParents: ReadonlySet<string>;
-  revealedId?: string;
-  revealedParents: ReadonlySet<string>;
+interface Actions {
+  session: Session;
+  marks: GitMarks;
+  currentFileId?: string | null;
+  parents: ReadonlySet<string>;
+  linkedId?: string;
   onOpen: ProjectSidebarProps["onOpen"];
+  onLoaded: () => void;
 }
 
-const ProjectEntries = memo(function ProjectEntries({ entries, ...actions }: { entries: ProjectEntry[] } & ProjectEntryActions) {
+function byName(a: ProjectItem, b: ProjectItem) {
+  return a.name.localeCompare(b.name);
+}
+
+function FolderContents({ id, ...actions }: Actions & { id: string }) {
+  const [view, setView] = useState<FolderView | null>();
+  const { session, onLoaded } = actions;
+  useEffect(() => session.subscribe(id, (next) => {
+    next?.directories.sort(byName);
+    next?.files.sort(byName);
+    setView(next);
+  }), [session, id]);
+  useLayoutEffect(() => { if (view) onLoaded(); }, [view, onLoaded]);
+  if (view === undefined) return <p role="status">Loading folder…</p>;
+  if (!view) return <p role="alert">Could not read this folder.</p>;
+  if (!view.directories.length && !view.files.length) return <p role="status">No folders or Markdown files.</p>;
   return (
     <ul>
-      {entries.map((entry) => (
-        <li key={entry.id}>
-          {entry.kind === "directory" ? (
-            <ProjectDirectory entry={entry} {...actions} />
-          ) : (
-            <button type="button" aria-current={entry.id === actions.currentFileId ? "page" : undefined}
-              onClick={() => actions.onOpen(entry.id)}>{entry.name}</button>
-          )}
+      {view.directories.map((entry) => (
+        <li key={entry.id}><ProjectDirectory entry={entry} {...actions} /></li>
+      ))}
+      {view.files.map((file) => (
+        <li key={file.id}>
+          <button type="button" aria-current={file.id === actions.currentFileId ? "page" : undefined}
+            {...gitAttributes(actions.marks[file.id])} onClick={() => actions.onOpen(file.id)}>
+            {file.name}
+          </button>
         </li>
       ))}
     </ul>
   );
-});
+}
 
-function ProjectDirectory({ entry, ...actions }: {
-  entry: Extract<ProjectEntry, { kind: "directory" }>;
-} & ProjectEntryActions) {
-  const [visited, setVisited] = useState(false);
-  const revealParent = actions.revealedParents.has(entry.id);
+function ProjectDirectory({ entry, ...actions }: Actions & { entry: ProjectItem }) {
+  const { parents } = actions;
+  const [open, setOpen] = useState(() => parents.has(entry.id));
+  useLayoutEffect(() => {
+    if (parents.has(entry.id)) setOpen(true);
+  }, [parents, entry.id]);
   return (
-    <details data-reveal-parent={revealParent || undefined}
-      onToggle={(event) => { if (event.currentTarget.open) setVisited(true); }}>
-      <summary data-revealed-directory={entry.id === actions.revealedId || undefined}>{entry.name}</summary>
-      {(visited || revealParent || actions.currentFileParents.has(entry.id)) && <ProjectEntries entries={entry.children} {...actions} />}
+    <details open={open}>
+      <summary data-revealed-directory={entry.id === actions.linkedId || undefined}
+        onClick={(event) => { event.preventDefault(); setOpen((value) => !value); }}
+        {...gitAttributes(actions.marks[entry.id])}>{entry.name}</summary>
+      {open && <FolderContents id={entry.id} {...actions} />}
     </details>
   );
+}
+
+const gitDescriptions = {
+  new: "New in Git",
+  modified: "Modified in Git",
+  both: "Contains new and modified files in Git",
+};
+
+function gitAttributes(mark?: GitMarks[string], path?: string) {
+  const description = mark && gitDescriptions[mark];
+  return {
+    "data-git": mark,
+    "aria-description": description,
+    title: path && description ? `${path}\n${description}` : path ?? description,
+  };
 }

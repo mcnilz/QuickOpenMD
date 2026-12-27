@@ -185,6 +185,9 @@ kbd {
 
 .project-sidebar-header button { padding: .15rem .4rem; font-size: 1.15rem; line-height: 1; }
 .project-sidebar-tree button { inline-size: 100%; padding-inline-start: 1.15rem; }
+.project-sidebar [data-git="new"] { color: #196537; }
+.project-sidebar [data-git="modified"] { color: #885000; }
+.project-sidebar [data-git="both"] { color: #70429a; }
 .project-sidebar :is(button, summary):hover,
 .project-sidebar summary[data-revealed-directory] { background: #eff2e9; }
 .project-sidebar button[aria-current] { background: #e1eadc; }

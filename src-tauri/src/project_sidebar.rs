@@ -1,19 +1,12 @@
 use crate::documents::is_markdown;
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fmt::Write,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
 };
-
-const ENTRIES_PER_BATCH: usize = 64;
-const SCAN_TIME_PER_BATCH: Duration = Duration::from_millis(8);
-const SCAN_PAUSE: Duration = Duration::from_millis(40);
 
 #[derive(Clone)]
 pub(crate) struct ProjectFile {
@@ -29,6 +22,7 @@ pub(crate) struct ProjectLocation {
     pub(crate) root: PathBuf,
     pub(crate) id: String,
     current_file_id: Option<String>,
+    current_folder_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -37,24 +31,160 @@ pub(crate) struct ProjectItem {
     name: String,
 }
 
-#[derive(Serialize)]
-pub(crate) struct ProjectFolderFiles {
-    folders: Vec<ProjectItem>,
+struct FolderListing {
+    directories: Vec<ProjectItem>,
     files: Vec<ProjectItem>,
+    paths: HashMap<String, ProjectFile>,
+    children: HashMap<String, PathBuf>,
 }
 
-pub(crate) struct ProjectBatch {
-    pub(crate) groups: Vec<ProjectFolderFiles>,
-    pub(crate) paths: Vec<(String, ProjectFile)>,
+fn read_folder(root: &Path, directory: &Path) -> io::Result<FolderListing> {
+    if !is_project_path(root, directory) || directory.canonicalize()? != directory {
+        return Err(io::Error::other("The folder has moved."));
+    }
+    let mut listing = FolderListing {
+        directories: Vec::new(),
+        files: Vec::new(),
+        paths: HashMap::new(),
+        children: HashMap::new(),
+    };
+    for entry in fs::read_dir(directory)?.flatten() {
+        let Some((folder, file)) = project_entry(root, entry) else {
+            continue;
+        };
+        let id = entry_id(root, &file.requested);
+        let item = ProjectItem {
+            id: id.clone(),
+            name: display_name(&file.requested),
+        };
+        if folder {
+            listing.directories.push(item);
+            listing.children.insert(id, file.requested);
+        } else {
+            listing.files.push(item);
+            listing.paths.insert(id, file);
+        }
+    }
+    Ok(listing)
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ProjectScanEvent {
-    Started { root: String, name: String },
-    Found { groups: Vec<ProjectFolderFiles> },
-    Finished,
-    Failed,
+    Started {
+        root: String,
+        name: String,
+        #[serde(rename = "pollGit")]
+        poll_git: bool,
+    },
+    Changed,
+}
+
+pub(crate) struct ProjectTree {
+    root: PathBuf,
+    watcher: Option<notify::RecommendedWatcher>,
+    recursive: bool,
+    watched: HashMap<String, PathBuf>,
+    open: HashMap<String, FolderListing>,
+}
+
+impl ProjectTree {
+    pub(crate) fn new(
+        root: PathBuf,
+        watcher: Option<notify::RecommendedWatcher>,
+        recursive: bool,
+    ) -> Self {
+        Self {
+            root,
+            watcher,
+            recursive,
+            watched: HashMap::new(),
+            open: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn started(&self) -> ProjectScanEvent {
+        ProjectScanEvent::Started {
+            root: self.root.to_string_lossy().into_owned(),
+            name: display_name(&self.root),
+            poll_git: !self.recursive && self.root.join(".git").exists(),
+        }
+    }
+
+    // Only IDs issued by a currently open parent may be used for navigation.
+    fn directory(&self, id: &str) -> Option<&PathBuf> {
+        if id.is_empty() {
+            return Some(&self.root);
+        }
+        self.open
+            .values()
+            .find_map(|listing| listing.children.get(id))
+    }
+
+    pub(crate) fn file(&self, id: &str) -> Option<ProjectFile> {
+        self.open
+            .values()
+            .find_map(|listing| listing.paths.get(id))
+            .cloned()
+    }
+
+    pub(crate) fn load(&mut self, id: String) -> io::Result<FolderView> {
+        use notify::{RecursiveMode, Watcher};
+        let path = self
+            .directory(&id)
+            .cloned()
+            .ok_or_else(|| io::Error::other("Unknown folder"))?;
+        if path.canonicalize()? != path {
+            return Err(io::Error::other("The folder has moved."));
+        }
+        let key = if self.recursive { "" } else { id.as_str() };
+        let target = if self.recursive { &self.root } else { &path };
+        let mode = if self.recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        // Subscribe first so a change during enumeration schedules another read.
+        if !self.watched.contains_key(key)
+            && let Some(watcher) = &mut self.watcher
+            && watcher.watch(target, mode).is_ok()
+        {
+            self.watched.insert(key.to_owned(), target.clone());
+        }
+        let mut listing = read_folder(&self.root, &path)?;
+        let view = FolderView {
+            directories: std::mem::take(&mut listing.directories),
+            files: std::mem::take(&mut listing.files),
+            watching: self.watched.contains_key(key),
+        };
+        self.open.insert(id, listing);
+        Ok(view)
+    }
+
+    pub(crate) fn close(&mut self, id: &str) {
+        use notify::Watcher;
+        if let Some(listing) = self.open.remove(id) {
+            for child in listing.children.keys() {
+                if self.open.contains_key(child) {
+                    self.close(child);
+                }
+            }
+        }
+        if !self.recursive
+            && let Some(path) = self.watched.remove(id)
+        {
+            if let Some(watcher) = &mut self.watcher {
+                let _ = watcher.unwatch(&path);
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct FolderView {
+    directories: Vec<ProjectItem>,
+    files: Vec<ProjectItem>,
+    watching: bool,
 }
 
 impl ProjectLocation {
@@ -77,7 +207,7 @@ impl ProjectLocation {
                 Err(error) => return Err(error),
             }
         };
-        let project_root = resolved.ancestors().find(|path| path.join(".git").is_dir());
+        let project_root = resolved.ancestors().find(|path| path.join(".git").exists());
         let Some(root) =
             project_root.or_else(|| (ancestor == directory).then_some(resolved.as_path()))
         else {
@@ -98,86 +228,16 @@ impl ProjectLocation {
             root: root.into(),
             id: path_id(root),
             current_file_id,
+            current_folder_ids: folder_items(root, &resolved)
+                .into_iter()
+                .map(|item| item.id)
+                .collect(),
         }))
     }
 
     pub(crate) fn folders_to_directory(&self, canonical: &Path) -> Option<Vec<ProjectItem>> {
         is_project_path(&self.root, canonical).then(|| folder_items(&self.root, canonical))
     }
-}
-
-impl ProjectScanEvent {
-    pub(crate) fn started(root: &Path) -> Self {
-        Self::Started {
-            root: root.to_string_lossy().into_owned(),
-            name: display_name(root),
-        }
-    }
-}
-
-pub(crate) fn scan_project(
-    root: &Path,
-    cancelled: &AtomicBool,
-    mut publish: impl FnMut(ProjectBatch) -> bool,
-) -> io::Result<()> {
-    let mut pending = VecDeque::from([root.to_owned()]);
-    let mut files = Vec::new();
-    let mut entries = 0;
-    let mut started = Instant::now();
-
-    let mut checkpoint = |files: &mut Vec<ProjectFile>| {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        if entries >= ENTRIES_PER_BATCH || started.elapsed() >= SCAN_TIME_PER_BATCH {
-            if !files.is_empty() && !publish(batch(root, std::mem::take(files))) {
-                return false;
-            }
-            thread::sleep(SCAN_PAUSE);
-            entries = 0;
-            started = Instant::now();
-        }
-        entries += 1;
-        !cancelled.load(Ordering::Relaxed)
-    };
-
-    // Finish examining each level before opening any directories found on that level.
-    while let Some(directory) = pending.pop_front() {
-        if !checkpoint(&mut files) {
-            return Ok(());
-        }
-        let listing = fs::canonicalize(&directory).and_then(|canonical| {
-            if canonical == directory {
-                fs::read_dir(&directory)
-            } else {
-                Err(io::Error::other("The folder has moved."))
-            }
-        });
-        let listing = match listing {
-            Ok(listing) => listing,
-            Err(error) if directory == root => return Err(error),
-            Err(_) => continue,
-        };
-        for entry in listing {
-            if !checkpoint(&mut files) {
-                return Ok(());
-            }
-            if let Some((is_directory, file)) =
-                entry.ok().and_then(|entry| project_entry(root, entry))
-            {
-                if is_directory {
-                    pending.push_back(file.requested);
-                } else {
-                    files.push(file);
-                }
-            }
-        }
-    }
-
-    if !files.is_empty() && !cancelled.load(Ordering::Relaxed) {
-        publish(batch(root, files));
-    }
-    Ok(())
 }
 
 fn project_entry(root: &Path, entry: fs::DirEntry) -> Option<(bool, ProjectFile)> {
@@ -211,34 +271,6 @@ fn project_entry(root: &Path, entry: fs::DirEntry) -> Option<(bool, ProjectFile)
             canonical,
         },
     ))
-}
-
-fn batch(root: &Path, files: Vec<ProjectFile>) -> ProjectBatch {
-    let mut groups: Vec<ProjectFolderFiles> = Vec::new();
-    let mut paths = Vec::with_capacity(files.len());
-    let mut current_directory = PathBuf::new();
-
-    for file in files {
-        let directory = file.requested.parent().expect("The file has a parent");
-        if current_directory != directory {
-            current_directory = directory.to_owned();
-            groups.push(ProjectFolderFiles {
-                folders: folder_items(root, directory),
-                files: Vec::new(),
-            });
-        }
-        let id = entry_id(root, &file.requested);
-        groups
-            .last_mut()
-            .expect("The file has a folder group")
-            .files
-            .push(ProjectItem {
-                id: id.clone(),
-                name: display_name(&file.requested),
-            });
-        paths.push((id, file));
-    }
-    ProjectBatch { groups, paths }
 }
 
 fn folder_items(root: &Path, directory: &Path) -> Vec<ProjectItem> {
@@ -334,6 +366,184 @@ fn path_id(path: &Path) -> String {
     id
 }
 
+fn git_status(root: &Path) -> Option<Vec<u8>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let mut git = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let output = git
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "--",
+            ":(icase)*.md",
+            ":(icase)*.markdown",
+        ])
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProjectUpdate {
+    pub(crate) marks: Option<HashMap<String, &'static str>>,
+    pub(crate) folders: Option<HashSet<String>>,
+}
+
+fn status_paths(bytes: &[u8]) -> impl Iterator<Item = (PathBuf, &'static str)> {
+    bytes.split(|byte| *byte == 0).filter_map(|record| {
+        let [x, y, b' ', name @ ..] = record else {
+            return None;
+        };
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(OsStr::from_bytes(name))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(std::str::from_utf8(name).ok()?.replace('/', "\\"));
+        if !is_markdown(&path)
+            || !path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let mark = match (*x, *y) {
+            (b'?', b'?') | (b'A', b' ' | b'M') | (b' ', b'A') => "new",
+            _ => "modified",
+        };
+        Some((path, mark))
+    })
+}
+
+pub(crate) fn git_marks(root: &Path) -> HashMap<String, &'static str> {
+    project_marks(root, &git_status(root).unwrap_or_default())
+}
+
+fn project_marks(root: &Path, status: &[u8]) -> HashMap<String, &'static str> {
+    let mut marks = HashMap::new();
+    for (path, mark) in status_paths(status) {
+        if !root.join(&path).is_file() {
+            continue;
+        }
+        // Relative ancestors include the file itself and the empty project root.
+        for ancestor in path.ancestors() {
+            let current = marks.entry(path_id(ancestor)).or_insert(mark);
+            if *current != mark {
+                *current = "both";
+            }
+        }
+    }
+    marks
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) paths: HashSet<PathBuf>,
+    pub(crate) git: bool,
+}
+
+impl Changes {
+    fn record(&mut self, root: &Path, result: notify::Result<notify::Event>) -> bool {
+        use notify::{EventKind, event::ModifyKind};
+        let pending = self.git || !self.paths.is_empty();
+        let Ok(event) = result else {
+            self.paths.insert(root.to_owned());
+            return !pending;
+        };
+        if event.need_rescan() {
+            self.paths.insert(root.to_owned());
+        }
+        let structural = matches!(
+            event.kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(ModifyKind::Name(_))
+                | EventKind::Any
+        );
+        for path in event.paths {
+            if let Ok(meta) = path.strip_prefix(root.join(".git")) {
+                self.git |= matches!(meta.to_str(), Some("index" | "HEAD" | "packed-refs"))
+                    || meta.starts_with("refs/heads")
+                    || meta == Path::new("info/exclude");
+            } else if path.ends_with(".gitignore") || path.ends_with(".git") {
+                self.git = true;
+            } else if !is_project_path(root, &path) {
+                continue;
+            } else if !structural {
+                // Content edits affect Git colors but not directory listings.
+                self.git |= is_markdown(&path);
+            } else {
+                if self.paths.len() >= 4096 {
+                    self.paths.clear();
+                    self.paths.insert(root.to_owned());
+                }
+                if !self.paths.contains(root) {
+                    self.paths.insert(path);
+                }
+            }
+        }
+        !pending && (self.git || !self.paths.is_empty())
+    }
+
+    pub(crate) fn folders(&self, root: &Path) -> Option<HashSet<String>> {
+        if self.paths.contains(root) {
+            return None;
+        }
+        Some(
+            self.paths
+                .iter()
+                .filter_map(|path| path.parent())
+                .map(|parent| entry_id(root, parent))
+                .collect(),
+        )
+    }
+}
+
+pub(crate) fn watch_project(
+    root: &Path,
+    changes: std::sync::Arc<std::sync::Mutex<Changes>>,
+    signal: impl Fn() + Send + 'static,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
+    let project = root.to_owned();
+    let config = Config::default()
+        .with_follow_symlinks(false)
+        .with_event_kinds(
+            EventKindMask::CREATE
+                | EventKindMask::REMOVE
+                | EventKindMask::MODIFY_NAME
+                | EventKindMask::MODIFY_DATA,
+        );
+    RecommendedWatcher::new(
+        move |event| {
+            if changes.lock().unwrap().record(&project, event) {
+                signal();
+            }
+        },
+        config,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,16 +574,6 @@ mod tests {
         }
     }
 
-    fn scan_fixture(root: &Path) -> Vec<ProjectBatch> {
-        let mut batches = Vec::new();
-        scan_project(root, &AtomicBool::new(false), |batch| {
-            batches.push(batch);
-            true
-        })
-        .unwrap();
-        batches
-    }
-
     #[test]
     fn reveals_empty_project_directories_without_including_git_metadata_or_outside_folders() {
         let fixture = Fixture::new("linked-folders");
@@ -393,8 +593,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["docs", "empty folder"]
         );
-        let batches = scan_fixture(&project.root);
-        assert_eq!(folders[0].id, batches[0].groups[0].folders[0].id);
+        let listing = read_folder(&project.root, &project.root).unwrap();
+        assert_eq!(folders[0].id, listing.directories[0].id);
         assert!(
             project
                 .folders_to_directory(&project.root)
@@ -414,6 +614,96 @@ mod tests {
     }
 
     #[test]
+    fn watches_ignored_files_without_marking_them_as_new() {
+        use std::{
+            process::Command,
+            sync::{Arc, Mutex, mpsc},
+        };
+        let fixture = Fixture::new("watch");
+        let root = fixture.0.canonicalize().unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.join(".gitignore"), "private/\n").unwrap();
+        fs::create_dir(root.join("private")).unwrap();
+        fixture.write("Guide.MARKDOWN");
+        let changes = Arc::new(Mutex::new(Changes::default()));
+        let (send, receive) = mpsc::channel();
+        let watcher = watch_project(&root, changes.clone(), move || {
+            let _ = send.send(());
+        })
+        .unwrap();
+        use std::time::{Duration, Instant};
+        let mut tree = ProjectTree::new(root.clone(), Some(watcher), false);
+        let view = tree.load(String::new()).unwrap();
+        assert_eq!(tree.watched.len(), 1);
+        let private = view.directories[0].id.clone();
+        assert!(tree.load(private.clone()).unwrap().watching);
+        assert_eq!(tree.watched.len(), 2);
+        let note = root.join("private/note.md");
+        fs::write(&note, "draft").unwrap();
+        let next = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                receive
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                let pending = std::mem::take(&mut *changes.lock().unwrap());
+                if pending.paths.contains(&note) {
+                    assert!(pending.folders(&root).unwrap().contains(&private));
+                    break;
+                }
+            }
+        };
+        next();
+        let file = tree.load(private.clone()).unwrap().files.remove(0);
+        assert_eq!(tree.file(&file.id).unwrap().requested, note);
+        let marks = git_marks(&root);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[""], "new");
+        assert_eq!(marks[&path_id(Path::new("Guide.MARKDOWN"))], "new");
+        fs::remove_file(&note).unwrap();
+        next();
+        assert!(tree.load(private.clone()).unwrap().files.is_empty());
+        tree.close(&private);
+        assert_eq!(tree.watched.len(), 1);
+        assert!(tree.file(&file.id).is_none());
+    }
+
+    #[test]
+    fn propagates_both_git_states_to_common_ancestors_only() {
+        let fixture = Fixture::new("folder-marks");
+        fixture.write("docs/guides/new.md");
+        fixture.write("docs/other/edited.md");
+        let marks = project_marks(
+            &fixture.0,
+            b"?? docs/guides/new.md\0 M docs/other/edited.md\0",
+        );
+        let docs = Path::new("docs");
+        assert_eq!(marks[""], "both");
+        assert_eq!(marks[&path_id(docs)], "both");
+        assert_eq!(marks[&path_id(&docs.join("guides"))], "new");
+        assert_eq!(marks[&path_id(&docs.join("other"))], "modified");
+        assert!(project_marks(&fixture.0, b"").is_empty());
+    }
+
+    #[test]
+    fn identifies_git_changes() {
+        let changes: HashMap<_, _> =
+            status_paths(b"?? docs/new file.MD\0 M edited.markdown\0AM added.md\0?? ignore.txt\0")
+                .collect();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[&Path::new("docs").join("new file.MD")], "new");
+        assert_eq!(changes[Path::new("edited.markdown")], "modified");
+        assert_eq!(changes[Path::new("added.md")], "new");
+    }
+
+    #[test]
     fn browses_only_markdown_in_the_nearest_git_project() {
         let fixture = Fixture::new("git");
         fixture.write("outer/.git/hidden.md");
@@ -429,26 +719,31 @@ mod tests {
         let guide_location = ProjectLocation::find(&guide_path).unwrap().unwrap();
         assert_eq!(location.id, guide_location.id);
         assert_ne!(location.current_file_id, guide_location.current_file_id);
-        let batches = scan_fixture(&location.root);
-        let groups: Vec<_> = batches.iter().flat_map(|batch| &batch.groups).collect();
-        let files: Vec<_> = groups
-            .iter()
-            .flat_map(|group| &group.files)
-            .map(|file| file.name.as_str())
-            .collect();
-        assert_eq!(files, ["README.MD", "index.md", "Guide.MARKDOWN"]);
-        let guide = groups.last().unwrap();
-        assert_eq!(
-            guide
-                .folders
-                .iter()
-                .map(|folder| folder.name.as_str())
-                .collect::<Vec<_>>(),
-            ["docs", "section", "deep"]
+        let mut tree = ProjectTree::new(location.root, None, false);
+        let view = tree.load(String::new()).unwrap();
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].name, "README.MD");
+        assert_eq!(view.directories.len(), 3);
+        assert!(
+            tree.load(guide_location.current_folder_ids[2].clone())
+                .is_err()
         );
-        assert_eq!(
-            Some(&guide.files[0].id),
-            guide_location.current_file_id.as_ref()
+        for id in guide_location.current_folder_ids {
+            tree.load(id).unwrap();
+        }
+        assert!(
+            tree.file(guide_location.current_file_id.as_ref().unwrap())
+                .is_some()
+        );
+        assert!(
+            tree.file(location.current_file_id.as_ref().unwrap())
+                .is_some()
+        );
+        tree.close(&location.current_folder_ids[0]);
+        assert_eq!(tree.open.len(), 1);
+        assert!(
+            tree.file(guide_location.current_file_id.as_ref().unwrap())
+                .is_none()
         );
     }
 
@@ -466,14 +761,10 @@ mod tests {
             location.root,
             current.parent().unwrap().canonicalize().unwrap()
         );
-        let batches = scan_fixture(&location.root);
-        let files: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| &batch.groups)
-            .flat_map(|group| &group.files)
-            .map(|file| file.name.as_str())
-            .collect();
-        assert_eq!(files, ["Current.md", "Guide.MARKDOWN"]);
+        let view = read_folder(&location.root, &location.root).unwrap();
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].name, "Current.md");
+        assert_eq!(view.directories[0].name, "nested");
         let vanished = fixture.0.join("missing/notes.md");
         assert!(ProjectLocation::find(&vanished).unwrap().is_none());
     }
@@ -488,8 +779,8 @@ mod tests {
         assert!(requested.is_file());
 
         let location = ProjectLocation::find(&requested).unwrap().unwrap();
-        let batches = scan_fixture(&location.root);
-        let files = &batches[0].groups[0].files;
+        let view = read_folder(&location.root, &location.root.join("Docs")).unwrap();
+        let files = &view.files;
         assert_eq!(files[0].name, "Guide.md");
         assert_eq!(location.current_file_id.as_ref(), Some(&files[0].id));
     }
@@ -514,8 +805,8 @@ mod tests {
         let requested = target.with_file_name("alias.MD");
         assert!(requested.is_file());
         let location = ProjectLocation::find(&requested).unwrap().unwrap();
-        let batches = scan_fixture(&location.root);
-        let alias = batches[0].groups[0]
+        let view = read_folder(&location.root, &location.root.join("Docs")).unwrap();
+        let alias = view
             .files
             .iter()
             .find(|file| file.name == "Alias.md")
@@ -524,44 +815,26 @@ mod tests {
     }
 
     #[test]
-    fn reports_shallow_files_before_descending_and_honors_cancellation() {
-        let fixture = Fixture::new("breadth");
+    fn loads_only_expanded_folders_and_rereads_on_reopen() {
+        let fixture = Fixture::new("lazy");
         let current = fixture.write("repo/index.md");
         fixture.write("repo/.git/hidden.md");
-        for package in 0..80 {
-            fixture.write(&format!(
-                "repo/node_modules/package-{package:02}/Guide.MARKDOWN"
-            ));
-        }
-        fixture.write("repo/docs/Shallow.md");
-        fixture.write("repo/docs/section/Deep.md");
-
+        fixture.write("repo/node_modules/package/Guide.md");
         let root = ProjectLocation::find(&current).unwrap().unwrap().root;
-        let batches = scan_fixture(&root);
-        assert!(batches.len() > 1);
-        let depths: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| &batch.paths)
-            .map(|(_, file)| {
-                file.requested
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .components()
-                    .count()
-            })
-            .collect();
-        assert_eq!(depths.len(), 83);
-        assert!(depths.is_sorted());
-
-        let cancelled = AtomicBool::new(false);
-        let mut files = 0;
-        scan_project(&root, &cancelled, |batch| {
-            files += batch.paths.len();
-            cancelled.store(true, Ordering::Relaxed);
-            true
-        })
-        .unwrap();
-        assert!(files > 0 && files < depths.len());
+        let mut tree = ProjectTree::new(root, None, false);
+        let view = tree.load(String::new()).unwrap();
+        let modules = view.directories[0].id.clone();
+        assert_eq!(tree.open.len(), 1);
+        assert_eq!(view.files.len(), 1);
+        let package = tree.load(modules.clone()).unwrap().directories[0]
+            .id
+            .clone();
+        assert_eq!(tree.load(package.clone()).unwrap().files.len(), 1);
+        tree.close(&modules);
+        assert_eq!(tree.open.len(), 1);
+        fixture.write("repo/node_modules/package/new.md");
+        tree.load(modules).unwrap();
+        assert_eq!(tree.load(package).unwrap().files.len(), 2);
     }
 
     #[cfg(unix)]
@@ -579,13 +852,13 @@ mod tests {
         symlink(root.join(".git/hidden.md"), root.join("metadata.md")).unwrap();
         symlink(&root, root.join("cycle")).unwrap();
 
-        let batches = scan_fixture(&root);
-        let paths: Vec<_> = batches.iter().flat_map(|batch| &batch.paths).collect();
-        assert_eq!(paths.len(), 2);
-        let alias = paths
-            .iter()
-            .find(|(_, file)| file.requested.ends_with("alias.md"))
+        let listing = read_folder(&root, &root).unwrap();
+        assert_eq!(listing.paths.len(), 2);
+        let alias = listing
+            .paths
+            .values()
+            .find(|file| file.requested.ends_with("alias.md"))
             .unwrap();
-        assert_eq!(alias.1.canonical, readme.canonicalize().unwrap());
+        assert_eq!(alias.canonical, readme.canonicalize().unwrap());
     }
 }
