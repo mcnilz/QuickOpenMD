@@ -93,6 +93,7 @@ function restoreReadingPosition(reader: HTMLElement, position: ReadingPosition, 
 
 export function App() {
   const [view, setView] = useState<DocumentView | null>(null);
+  const [showChanges, setShowChanges] = useState(true);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [dropError, setDropError] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -378,6 +379,15 @@ export function App() {
             {projectSidebar ? "Hide Project Sidebar" : "Show Project Sidebar"}
           </button>
         )}
+        {documentId !== undefined && (
+          <button type="button" onClick={() => {
+            contextMenu.current?.hidePopover();
+            setShowChanges(value => !value);
+            reader.current?.focus({ preventScroll: true });
+          }}>
+            {showChanges ? "Hide Git Changes" : "Show Git Changes"}
+          </button>
+        )}
         {canSetFileAssociations && (
           <>
             <button type="button" onClick={() => void setFileAssociations("register")}>Register File Associations</button>
@@ -411,7 +421,8 @@ export function App() {
           }}
           onPointerLeave={() => setLinkPreview(undefined)}>
           {text !== undefined ? (
-            <MarkdownDocument key={documentId} text={text} reader={reader} openLink={openLink} />
+            <MarkdownDocument key={documentId} text={text} reader={reader} openLink={openLink}
+              diffDocumentId={showChanges ? documentId : undefined} />
           ) : (
             <div className="welcome">
               <span className="document-icon" aria-hidden="true" />

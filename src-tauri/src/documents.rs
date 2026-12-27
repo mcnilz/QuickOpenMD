@@ -679,6 +679,33 @@ pub(crate) async fn follow_document_link(
 }
 
 #[tauri::command]
+pub(crate) async fn git_changes(
+    window: WebviewWindow,
+    document_id: u64,
+) -> Option<Vec<crate::project_sidebar::GitChange>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, path) = {
+            let viewers = viewer_windows(window.app_handle());
+            let active = viewers
+                .windows
+                .get(window.label())?
+                .active_document
+                .as_ref()?;
+            if active.document.id != document_id || active.oversized {
+                return None;
+            }
+            (
+                active.path.project.as_ref()?.root.clone(),
+                active.path.canonical.clone()?,
+            )
+        };
+        crate::project_sidebar::document_changes(&root, &path)
+    })
+    .await
+    .ok()?
+}
+
+#[tauri::command]
 pub(crate) fn browse_project(
     window: WebviewWindow,
     project_id: String,

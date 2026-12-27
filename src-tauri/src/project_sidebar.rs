@@ -366,7 +366,7 @@ fn path_id(path: &Path) -> String {
     id
 }
 
-fn git_status(root: &Path) -> Option<Vec<u8>> {
+fn git_command(root: &Path) -> Option<std::process::Command> {
     if !root.join(".git").exists() {
         return None;
     }
@@ -376,17 +376,19 @@ fn git_status(root: &Path) -> Option<Vec<u8>> {
         use std::os::windows::process::CommandExt;
         git.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let output = git
-        .current_dir(root)
+    git.current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    Some(git)
+}
+
+fn git_status(root: &Path) -> Option<Vec<u8>> {
+    let output = git_command(root)?
         .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -437,6 +439,97 @@ fn status_paths(bytes: &[u8]) -> impl Iterator<Item = (PathBuf, &'static str)> {
 
 pub(crate) fn git_marks(root: &Path) -> HashMap<String, &'static str> {
     project_marks(root, &git_status(root).unwrap_or_default())
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct GitChange {
+    start: usize,
+    end: usize,
+    kind: &'static str,
+}
+
+fn changed_lines(patch: &[u8]) -> Vec<GitChange> {
+    patch
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let header = std::str::from_utf8(line.strip_prefix(b"@@ -")?).ok()?;
+            let (old, rest) = header.split_once(" +")?;
+            let (new, _) = rest.split_once(" @@")?;
+            let (start, count) = new.split_once(',').unwrap_or((new, "1"));
+            let start = start.parse::<usize>().ok()?;
+            let count = count.parse::<usize>().ok()?;
+            Some(GitChange {
+                start,
+                end: start.checked_add(count.saturating_sub(1))?,
+                // For an empty new range Git gives the line just before the gap.
+                kind: if count == 0 {
+                    "deleted"
+                } else if old.ends_with(",0") {
+                    "new"
+                } else {
+                    "modified"
+                },
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn document_changes(root: &Path, path: &Path) -> Option<Vec<GitChange>> {
+    if !is_project_path(root, path) {
+        return None;
+    }
+    let output = git_command(root)?
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--unified=0",
+            "--inter-hunk-context=0",
+            "HEAD",
+            "--",
+        ])
+        .arg(path.strip_prefix(root).ok()?)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| changed_lines(&output.stdout))
+}
+
+#[test]
+fn reads_current_line_ranges_and_deletion_gaps() {
+    let changes = changed_lines(
+        b"@@ -1 +0,0 @@\n@@ -3 +2 @@\n-old\n+new\n@@ -4,0 +4,2 @@ title\n@@ -9,2 +10,0 @@\n",
+    );
+    assert_eq!(
+        changes,
+        [
+            GitChange {
+                start: 0,
+                end: 0,
+                kind: "deleted"
+            },
+            GitChange {
+                start: 2,
+                end: 2,
+                kind: "modified"
+            },
+            GitChange {
+                start: 4,
+                end: 5,
+                kind: "new"
+            },
+            GitChange {
+                start: 10,
+                end: 10,
+                kind: "deleted"
+            },
+        ]
+    );
 }
 
 fn project_marks(root: &Path, status: &[u8]) -> HashMap<String, &'static str> {

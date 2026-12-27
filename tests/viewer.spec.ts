@@ -21,6 +21,7 @@ async function serveViewer(
     projects?: Record<string, { root: string; name: string; batches: ProjectFolderFiles[][] }>;
     projectFiles?: Record<string, DocumentView>;
     pollGit?: boolean;
+    changes?: { start: number; end: number; kind: string }[];
   } = {},
   canSetFileAssociations = true,
   renderOverride?: (request: DiagramRequest) => Promise<DiagramReply>,
@@ -84,6 +85,8 @@ async function serveViewer(
                 publish(target);
               }
               else throw new Error("Unexpected link activation");
+            } else if (command === "git_changes") {
+              return navigation.changes ?? null;
             } else if (command === "browse_project") {
               const project = navigation.projects?.[args.projectId];
               if (!project) return false;
@@ -184,6 +187,82 @@ async function selectContextMenuAction(page: Page, name = "Open File") {
   await page.getByRole("main").click({ button: "right", position: { x: 20, y: 20 } });
   await page.getByRole("button", { name }).click();
 }
+
+test("toggles Git markers on rendered blocks with YAML line offsets", async ({ page }) => {
+  const text = "---\ntitle: Guide\n---\n# Guide\n\nFirst\nsecond\n\n- One\n- Two\n\n| A |\n| - |\n| B |";
+  await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text }, error: null }], [], {
+    changes: [
+      { start: 2, end: 2, kind: "modified" },
+      { start: 7, end: 7, kind: "modified" },
+      { start: 10, end: 10, kind: "new" },
+      { start: 14, end: 14, kind: "new" },
+    ],
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const marks = page.locator("article [data-change]");
+  await expect(marks).toHaveCount(4);
+  await expect(page.locator("article p")).toHaveAttribute("data-change", "modified");
+  await expect(page.locator("article li[data-change=new]")).toHaveText("Two");
+  await expect(page.locator("article tr[data-change=new]")).toHaveText("B");
+  await selectContextMenuAction(page, "Hide Git Changes");
+  await expect(marks).toHaveCount(0);
+  await selectContextMenuAction(page, "Show Git Changes");
+  await expect(page.getByRole("button", { name: "Hide Git Changes" })).toBeHidden();
+  await expect(marks).toHaveCount(4);
+});
+
+test("marks deletion gaps by default at the start, between and inside blocks, and at the end", async ({ page }) => {
+  const text = "# Guide\n\nFirst\nsecond\nthird\n\nLast";
+  await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text }, error: null }], [], {
+    changes: [0, 3, 5, 7].map(start => ({ start, end: start, kind: "deleted" })),
+  });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const marks = page.locator("article [data-deletion]");
+  await expect(marks).toHaveCount(4);
+  await expect(marks).toHaveText(["Guide", "First second third", "Last", ""]);
+  const styles = await marks.evaluateAll(nodes => nodes.map(node => {
+    const marker = getComputedStyle(node, "::before");
+    return [marker.backgroundImage, marker.backgroundPositionY, marker.height];
+  }));
+  for (const [image] of styles) expect(image).toContain("rgb(197, 45, 54)");
+  expect(parseFloat(styles[1][1])).toBeCloseTo(33.33, 1);
+  expect(styles[3][2]).toBe("3px");
+  await selectContextMenuAction(page, "Hide Git Changes");
+  await expect(marks).toHaveCount(0);
+});
+
+test("keeps Git marks aligned beside the scrollbar during scrolling and resizing", async ({ page }) => {
+  const text = Array.from({ length: 100 }, (_, i) => `Paragraph ${i}`).join("\n\n");
+  await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text }, error: null }], [], {
+    changes: [
+      { start: 5, end: 5, kind: "new" },
+      { start: 99, end: 99, kind: "modified" },
+      { start: 197, end: 197, kind: "deleted" },
+    ],
+  });
+  await page.setViewportSize({ width: 900, height: 600 });
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  const marks = page.locator(".git-overview span");
+  await expect(marks).toHaveCount(3);
+  await expect(marks.nth(0)).toHaveCSS("background-color", "rgb(40, 132, 73)");
+  await expect(marks.nth(1)).toHaveCSS("background-color", "rgb(191, 119, 12)");
+  await expect(marks.nth(2)).toHaveCSS("background-color", "rgb(197, 45, 54)");
+  const positions = () => marks.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().top));
+  const initial = await positions();
+  expect(initial[0]).toBeLessThan(40);
+  expect(initial[1]).toBeGreaterThan(280);
+  expect(initial[1]).toBeLessThan(320);
+  expect(initial[2]).toBeGreaterThan(550);
+  await page.getByRole("main").evaluate(reader => reader.scrollTop = reader.scrollHeight);
+  expect(await positions()).toEqual(initial);
+  await page.setViewportSize({ width: 900, height: 400 });
+  await expect.poll(async () => (await positions())[1]).toBeCloseTo(initial[1] * 2 / 3, 0);
+  await selectContextMenuAction(page, "Hide Git Changes");
+  await expect(marks).toHaveCount(0);
+});
 
 const sidebarFillerFolders: ProjectFolderFiles[] = Array.from({ length: 30 }, (_, index) => ({
   folders: [{ name: `folder-${index}`, id: `folder-${index}` }],

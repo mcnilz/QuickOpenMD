@@ -253,6 +253,44 @@ kbd {
 
 .markdown-body h1 { font: 400 clamp(2rem, 5vw, 2.85rem)/1.12 Georgia, serif; }
 .markdown-body > :first-child { margin-top: 0; }
+.reader [data-change="new"] { --change-color: #288449; }
+.reader [data-change="modified"] { --change-color: #bf770c; }
+.reader { --deletion-color: #c52d36; }
+.git-overview {
+  position: sticky;
+  top: 0;
+  height: 0;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+}
+.git-overview span {
+  position: absolute;
+  right: 0;
+  width: 5px;
+  background: var(--change-color);
+}
+.git-overview [data-change="deleted"] { background: var(--deletion-color); }
+.markdown-body [data-change]:not(:has([data-change])) {
+  box-shadow: -.45rem 0 0 -.05rem var(--change-color);
+  background-color: color-mix(in srgb, var(--change-color) 9%, transparent);
+}
+.markdown-body tr[data-change] > :first-child {
+  box-shadow: inset 4px 0 var(--change-color);
+}
+.markdown-body [data-deletion] { position: relative; }
+.markdown-body [data-deletion]::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: -.9rem;
+  top: -1.5px;
+  bottom: -1.5px;
+  width: 1.35rem;
+  color: var(--deletion-color);
+  background: var(--deletions, linear-gradient(currentColor, currentColor) 0 0 / 100% 3px no-repeat);
+}
+.markdown-body :is(td, th)[data-deletion]::before { left: 0; top: 0; }
 .markdown-body :is(p, ul, ol, blockquote, pre, .table-scroll) { margin: 0 0 1.1rem; }
 .markdown-body li > :is(ul, ol) { margin-bottom: 0; }
 .markdown-body :is(ul, ol) { padding-inline-start: 1.6rem; }
