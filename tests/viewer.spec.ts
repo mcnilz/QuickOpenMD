@@ -184,7 +184,7 @@ async function inspectImage<T>(image: Locator, inspect: (svg: Locator) => Promis
 }
 
 async function selectContextMenuAction(page: Page, name = "Open File") {
-  await page.getByRole("main").click({ button: "right", position: { x: 20, y: 20 } });
+  await page.getByRole("main").click({ button: "right", position: { x: 80, y: 20 } });
   await page.getByRole("button", { name }).click();
 }
 
@@ -262,6 +262,30 @@ test("keeps Git marks aligned beside the scrollbar during scrolling and resizing
   await expect.poll(async () => (await positions())[1]).toBeCloseTo(initial[1] * 2 / 3, 0);
   await selectContextMenuAction(page, "Hide Git Changes");
   await expect(marks).toHaveCount(0);
+});
+
+test("reveals the sidebar icon in the top-left corner and toggles in place", async ({ page }) => {
+  await serveViewer(page, [{ document: { id: 1, name: "Guide.md", text: "# Guide" }, error: null }]);
+  await page.goto("/");
+  const toggle = page.getByRole("button", { name: "Toggle Project Sidebar" });
+  const icon = toggle.locator("svg");
+  const sidebar = page.getByRole("complementary", { name: "Project files" });
+  await expect(toggle).toHaveCount(0);
+  await selectContextMenuAction(page);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(icon).toBeHidden();
+  await page.mouse.move(5, 5);
+  await expect(icon).toBeVisible();
+  await page.mouse.click(20, 20);
+  await expect(sidebar).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await page.mouse.move(300, 200);
+  await expect(icon).toBeHidden();
+  await page.mouse.move(20, 20);
+  await expect(icon).toBeVisible();
+  await page.mouse.click(20, 20);
+  await expect(sidebar).toBeHidden();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
 });
 
 const sidebarFillerFolders: ProjectFolderFiles[] = Array.from({ length: 30 }, (_, index) => ({

@@ -410,6 +410,16 @@ export function App() {
       </div>
 
       <div className="reading-area">
+        {currentDocument && (
+          <button type="button" className="sidebar-toggle" onClick={toggleProjectSidebar}
+            aria-label="Toggle Project Sidebar" aria-expanded={!!projectSidebar}
+            title={projectSidebar ? "Hide Project Sidebar" : "Show Project Sidebar"}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+              <rect x="2.5" y="4" width="19" height="16" rx="2" />
+              <path d="M9 4v16" />
+            </svg>
+          </button>
+        )}
         {projectSidebar && currentDocument && (
           <ProjectSidebar key={currentDocument.project?.id} project={currentDocument.project}
             reveal={projectSidebar === "keep-position" ? undefined : projectSidebar}

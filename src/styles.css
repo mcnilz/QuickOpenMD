@@ -137,7 +137,31 @@ kbd {
   color: var(--accent);
 }
 
-.reading-area { display: flex; min-block-size: 0; }
+.reading-area { position: relative; display: flex; min-block-size: 0; }
+
+.sidebar-toggle {
+  position: absolute;
+  inset: 0 auto auto 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  outline-offset: -2px;
+}
+
+.sidebar-toggle svg {
+  display: block;
+  width: 2rem;
+  height: 2rem;
+  padding: .35rem;
+  border-radius: .35rem;
+  background: #eff2e9;
+  visibility: hidden;
+}
+
+.sidebar-toggle:is(:hover, :focus-visible) svg { visibility: visible; }
 
 .project-sidebar {
   display: flex;
@@ -154,7 +178,7 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: .35rem;
-  padding: .4rem .55rem .4rem .8rem;
+  padding: .4rem .55rem .4rem 2.25rem;
   border-block-end: 1px solid var(--border);
 }
 
@@ -240,7 +264,7 @@ kbd {
 .markdown-body {
   max-width: 55rem;
   margin: auto;
-  padding: clamp(1.2rem, 4vw, 2.5rem) clamp(1rem, 4vw, 2.5rem) 4rem;
+  padding: clamp(2rem, 4vw, 2.5rem) clamp(1rem, 4vw, 2.5rem) 4rem;
   font-size: 1.03rem;
   line-height: 1.65;
   overflow-wrap: anywhere;
