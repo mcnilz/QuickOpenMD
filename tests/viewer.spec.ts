@@ -1131,6 +1131,44 @@ test("offers English choices when a Markdown file is dropped into an occupied wi
   }
 });
 
+test("expands the README diagram table and collapses it with the keyboard", async ({ page }) => {
+  const text = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  await serveViewer(page, [{ document: { id: 1, name: "README.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+
+  const section = page.locator("details").filter({ hasText: "xychart-beta" });
+  const summary = section.locator("summary");
+  await expect(summary).toBeVisible();
+  await expect(section.locator("table")).toBeHidden();
+  await summary.click();
+  await expect(section.getByRole("cell", { name: /xychart-beta/ })).toBeVisible();
+  await summary.press("Enter");
+  await expect(section.locator("table")).toBeHidden();
+});
+
+test("supports nested details and open without enabling other HTML", async ({ page }) => {
+  const text = [
+    "<details open>", "<summary>Outer</summary>", "", "**Visible**", "",
+    "<details><summary>Inner</summary>", "", "Hidden", "", "</details>", "</details>", "",
+    "<button>Unsafe</button>", "", "<details ontoggle='alert(1)'><summary>Unsafe</summary></details>", "",
+    "```html", "<details><summary>Example</summary></details>", "```", "",
+    "<details><summary>Unfinished</summary>", "", "Still readable",
+  ].join("\n");
+  const requests = await serveViewer(page, [{ document: { id: 1, name: "Details.md", text }, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page);
+  await expect(page.locator("article details")).toHaveCount(2);
+  await expect(page.locator("details[open] strong")).toHaveText("Visible");
+  await expect(page.getByText("Hidden")).toBeHidden();
+  await page.locator("details details summary").click();
+  await expect(page.getByText("Hidden")).toBeVisible();
+  await expect(page.locator("article button, article [ontoggle]")).toHaveCount(0);
+  await expect(page.locator("pre code")).toContainText("<summary>Example</summary>");
+  await expect(page.getByText("Still readable")).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
 test("renders local Mermaid diagrams and keeps wide diagrams and broken source reachable", async ({ page }) => {
   const name = "Markdown sample 世界.md";
   const document = { id: 1, name, text: readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8") };

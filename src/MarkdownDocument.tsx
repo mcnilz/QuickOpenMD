@@ -5,6 +5,7 @@ import type { RefObject } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { markdownDetails } from "./markdownDetails";
 import { DocumentMetadata, readFrontmatter } from "./DocumentMetadata";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { DiagramCache } from "./diagramQueue";
@@ -196,7 +197,7 @@ export const MarkdownDocument = memo(function MarkdownDocument({
           deletion={gaps[0] < offset}
           change={first && first.start <= frontmatter.lines ? first.kind : undefined} />}
         <Markdown skipHtml remarkPlugins={[remarkGfm]} components={components}
-          rehypePlugins={ranges ? [gitMarkers(ranges, gaps.filter(line => line >= offset), offset)] : []}>
+          rehypePlugins={ranges ? [markdownDetails, gitMarkers(ranges, gaps.filter(line => line >= offset), offset)] : [markdownDetails]}>
           {frontmatter?.body ?? text}
         </Markdown>
       </article>

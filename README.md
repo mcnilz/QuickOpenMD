@@ -1,41 +1,170 @@
 # QuickOpenMD
 
-QuickOpenMD is a portable, offline Markdown viewer. It opens local `.md` and `.markdown` files in a read-only view and renders embedded Mermaid diagrams.
+**A portable, offline Markdown viewer for Windows and Linux.** Open a README, browse a project's docs, and zoom into Mermaid diagrams. QuickOpenMD opens local `.md` and `.markdown` files read-only, so you can keep writing in your favorite editor.
+
+[**Download the latest release**](https://github.com/mcnilz/QuickOpenMD/releases/latest) · [Windows setup](#quick-start-on-windows) · [Linux setup](#quick-start-on-linux) · [Keyboard shortcuts](#keyboard-shortcuts)
 
 ## Features
 
-- Read GitHub Flavored Markdown files offline and copy selections as Markdown.
-- Fit Mermaid diagrams to the window, zoom in, and choose a layout or edge routing for supported diagrams.
-- Follow relative Markdown links in the same window or a new one and return to your previous reading position.
-- Open files by dropping them into the viewer or register QuickOpenMD with Windows File Explorer.
-- See changes as a file is saved while keeping your place in the document.
+- **Preview edits as you save.** Keep the viewer beside your editor. The document refreshes automatically and keeps your reading position.
+- **Browse project docs.** Switch files in the sidebar, open relative links in a second window, or go back to where you left off.
+- **Review Git changes.** Spot new and modified files in the sidebar. See additions, replacements, and deletions in the rendered document and beside the scrollbar.
+- **Explore [Mermaid diagrams](#supported-mermaid-diagrams).** Zoom in, fit a diagram to the window, or try a different layout to untangle a busy flowchart.
+- **Inspect YAML front matter.** Read metadata such as titles, tags, and nested fields above the document.
+- **Copy as Markdown.** Select rendered text and copy it with its formatting. Copy a whole diagram to get the original Mermaid code.
+- **Choose your reading setup.** Use a light, dark, or system theme and set separate fonts and sizes for body text, code, and the interface.
 
 ## Quick start on Windows
 
-1. Open [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases) and download the Windows x64 ZIP under **Assets**.
-2. Extract the ZIP to a folder of your choice. Install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download) if Windows does not already have it.
-3. Run `QuickOpenMD.exe`. Press `Ctrl+O` to pick a Markdown file or drop a file into the window.
+1. Download `QuickOpenMD-<version>-windows-x64.zip` from **Assets** on the [releases page](https://github.com/mcnilz/QuickOpenMD/releases).
+2. Extract the ZIP and run `QuickOpenMD.exe`. If Windows is missing the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download), install it first.
+3. Drop a Markdown file into the window or press `Ctrl+O` to choose one.
+
+To open files from File Explorer, right-click in the viewer and choose **Settings → Register File Associations**. You can then select QuickOpenMD under **Open with** or set it as your default Markdown viewer in Windows.
 
 ## Quick start on Linux
 
-For releases that include a Linux asset, download `QuickOpenMD-<version>-linux-x64.tar.gz` from [GitHub Releases](https://github.com/mcnilz/QuickOpenMD/releases). Extract it into a directory of your choice and run `./QuickOpenMD` in a graphical session.
+1. Under **Assets** on the [releases page](https://github.com/mcnilz/QuickOpenMD/releases), choose a release that includes `QuickOpenMD-<version>-linux-x64.tar.gz`.
+2. Extract the archive and run `./QuickOpenMD` from the extracted directory in a graphical desktop session.
+3. Drop a Markdown file into the window or press `Ctrl+O` to choose one.
+
+<details>
+<summary>Linux requirements and troubleshooting</summary>
 
 The archive targets x86-64 Linux with glibc 2.39 or later. Install WebKitGTK 4.1 (including JavaScriptCoreGTK), GTK 3 (including GDK and GdkPixbuf), GLib, Cairo, D-Bus, libsoup 3, and the GCC runtime with your distribution's package manager. Use an active desktop D-Bus session. Mermaid rendering also requires a systemd user manager with cgroup v2 memory control. When that control is unavailable, the viewer displays the Mermaid source. The release archive was tested on Ubuntu 24.04 x64 in Multipass.
 
+Install `xdg-utils` to open web links in your default browser. The font picker uses `fc-list` to list installed fonts.
+
+</details>
+
+## Supported Mermaid diagrams
+
+Start a `mermaid` code block with one of the keywords below. For example, use `xychart` to plot bars, lines, or both.
+
+````markdown
+```mermaid
+xychart
+    x-axis [Jan, Feb, Mar]
+    bar [3, 5, 4]
+    line [2, 4, 5]
+```
+````
+
+<details>
+<summary>Supported Mermaid diagram types and keywords</summary>
+
+QuickOpenMD bundles Mermaid 12.4.1. Keep the capitalization and any `-beta` suffix shown below. Where multiple keywords are listed, you can use any of them for that diagram type.
+
+| Diagram | Starting keyword |
+| --- | --- |
+| **Charts and data** | |
+| XY chart (bars and lines) | `xychart`, `xychart-beta` |
+| Pie chart | `pie` |
+| Quadrant chart | `quadrantChart` |
+| Radar chart | `radar-beta` |
+| Sankey diagram | `sankey`, `sankey-beta` |
+| Treemap | `treemap`, `treemap-beta` |
+| Venn diagram | `venn-beta` |
+| **Processes and planning** | |
+| Flowchart | `flowchart`, `graph`, `flowchart-elk` |
+| Agent flow | `agentflow`, `agentflow-beta` |
+| Swimlane diagram | `swimlane-beta` |
+| User journey | `journey` |
+| Gantt chart | `gantt` |
+| Kanban board | `kanban` |
+| Timeline | `timeline` |
+| **Software and systems** | |
+| Architecture diagram | `architecture-beta` |
+| Block diagram | `block`, `block-beta` |
+| C4 model | `C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment` |
+| Class diagram | `classDiagram`, `classDiagram-v2` |
+| Entity relationship diagram | `erDiagram` |
+| Event modeling | `eventmodeling` |
+| Git graph | `gitGraph` |
+| Packet diagram | `packet`, `packet-beta` |
+| Requirement diagram | `requirementDiagram` |
+| Sequence diagram | `sequenceDiagram` |
+| State diagram | `stateDiagram`, `stateDiagram-v2` |
+| Use case diagram | `usecase-beta` |
+| **Analysis and mapping** | |
+| Cynefin framework | `cynefin-beta` |
+| Ishikawa (fishbone) diagram | `ishikawa`, `ishikawa-beta` |
+| Mind map | `mindmap` |
+| Tree view | `treeView-beta` |
+| Wardley map | `wardley-beta` |
+| **Grammar and syntax** | |
+| Railroad diagram | `railroad-beta` |
+| Railroad diagram from EBNF | `railroad-ebnf-beta` |
+| Railroad diagram from ABNF | `railroad-abnf-beta` |
+| Railroad diagram from PEG | `railroad-peg-beta` |
+
+Use `info` to display the bundled Mermaid version. Layout and routing controls vary by diagram type.
+
+</details>
+
 ## Using the viewer
 
-- **Files and links.** Drop a file into an occupied window to choose **Replace**, **Open in New Window**, or **Cancel**. Hover over a relative Markdown or web link to see its destination at the bottom of the window. Click a relative Markdown link or focus it and press `Enter` to follow it in the current window. Middle-click opens it in a new window. Right-click an HTTP or HTTPS link and choose **Open in External Browser** to open it in your default browser. On Linux this action uses `xdg-open` from `xdg-utils`. Press `Alt+←` or use the mouse Back button to go back. Opening a document that is already displayed focuses its window and preserves its reading position.
-- **Project sidebar.** Move the pointer to the top-left corner and click the sidebar icon to show or hide the file tree. You can also right-click a document and choose **Show Project Sidebar**. The tree shows Markdown files under the nearest folder containing a `.git` directory or worktree file. Outside Git projects, the document’s own folder is the root. The sidebar lists immediate subfolders and Markdown files, expanding the path to the open document. It reads other folders only when you expand them and reloads them each time you reopen them. Empty and Git-ignored folders are visible. Git metadata stays hidden. The tree keeps its position when you switch files within the same root.
-- **Live updates.** Linux uses one inotify watch for the project root and one per expanded folder. Collapsing a folder releases watches for the whole branch. Windows uses one recursive watch. Open folders update through native file notifications, including for Git-ignored files. If a watch is unavailable, the active sidebar checks that folder every four seconds.
-- **Git colors.** With Git on your PATH, new Markdown files appear in green and modified files in amber. Parent folders use the same colors up to the project root, with purple for folders containing both kinds of changes. Hover over a name to read its status. Ignored files keep their normal color. On Linux, the active sidebar checks Git every four seconds to keep collapsed folder colors up to date. Updates pause while the window is inactive and resume on focus.
-- **File size.** QuickOpenMD opens Markdown files up to 10 MiB. If an open file grows past that limit, the viewer shows the last readable version with an out-of-date notice until the file fits again.
-- **Mermaid diagrams.** Diagrams render automatically as images, with visible blocks given priority. Links inside diagrams are inactive. Hover over a diagram or focus its controls with the keyboard to zoom. **Fit to Width** restores automatic fitting. Supported diagrams offer ELK, Dagre, or Layered layouts, and flowcharts also offer **Compact ELK**. **Labels** reveals selectable text and screen readers can read the image description. Copying a complete diagram as Markdown preserves its original Mermaid code. If a render fails, its source remains available alongside an explanation.
-- **Appearance.** Right-click and choose **Settings** or press `Ctrl+,`. Choose **Light**, **Dark**, or **System** to follow the system theme. Set separate font families and sizes for **Interface**, **Body text**, and **Code**. The list refreshes when you open Settings. **Code** lists only monospaced fonts. For **Interface** and **Body text**, choose **Custom** to type a name. On Linux, listing fonts requires `fc-list`. Changes are saved locally as you make them. **Reset appearance** restores the original fonts and light theme.
-- **File Explorer.** Choose **Settings → Register File Associations** from the right-click menu. QuickOpenMD appears under **Open with** and **Settings → Apps → Default apps** for both Markdown extensions. **Remove File Associations** removes its registration. Both commands apply to the current Windows account and work without administrator rights. Before moving the executable, close the viewer. Run it from its new location and register it again.
+Click a section's summary or focus it and press `Enter` to expand or collapse it. QuickOpenMD supports `<details>`, `<details open>`, and `<summary>`. Leave a blank line after `</summary>` and before `</details>` for Markdown formatting inside the section.
 
-Git changes are visible by default in tracked files. Green marks additions and amber marks replacements compared with `HEAD`, including staged changes. A short red line marks a deletion, with an approximate position inside multi-line blocks. In long documents, matching marks beside the scrollbar show where changes occur throughout the document. The comparison refreshes when the document changes or the window regains focus. Right-click and choose **Hide Git Changes** or **Show Git Changes** to toggle both sets of markers.
+QuickOpenMD uses [`remark-gfm`](https://github.com/remarkjs/remark-gfm) for Markdown extensions. The viewer skips other embedded HTML and shows alt text in place of images. Footnote and email links are inactive.
 
-Try the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.md) to see GitHub Flavored Markdown, a flowchart with nested groups, a sequence diagram, and an invalid Mermaid block.
+Try the [sample document](tests/fixtures/Markdown%20sample%20%E4%B8%96%E7%95%8C.md) to explore a nested flowchart, a sequence diagram, and an intentionally invalid Mermaid block.
+
+### Keyboard shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Open a Markdown file | `Ctrl+O` |
+| Copy the selection as Markdown | `Ctrl+C` |
+| Follow a focused relative Markdown link | `Enter` |
+| Return to the previous document and reading position | `Alt+←` |
+| Open settings | `Ctrl+,` |
+| Open the context menu | `Shift+F10` |
+
+### Browse a project
+
+Right-click and choose **Show Project Sidebar**, or move the pointer to the top-left corner and click the sidebar icon. The tree starts at the nearest Git project root or, outside a repository, the open file's folder.
+
+Hover over a link to preview its destination. Click a relative Markdown link to follow it, or middle-click to read both files side by side. Use the mouse Back button to return. For web links, right-click and choose **Open in External Browser**.
+
+### Review Git changes
+
+With Git on your `PATH`, the sidebar highlights new files in green and modified files in amber. A purple folder contains both. Hover over a name to see its status.
+
+In tracked documents, QuickOpenMD compares your file with `HEAD`, including staged changes. Green marks additions, amber marks replacements, and a short red line marks deletions. In long documents, look beside the scrollbar to find changes off screen. Right-click and choose **Hide Git Changes** or **Show Git Changes** to toggle the markers.
+
+### Explore a diagram
+
+Hover over a diagram or focus its controls with the keyboard to zoom. **Fit to Width** restores automatic sizing. Use **Labels** to select text inside a diagram. Depending on the diagram type, you can change the layout or edge routing. Flowcharts also offer **Compact ELK**.
+
+If a diagram fails to render, you can still read its source and the error explanation. Links inside diagrams are inactive.
+
+<details>
+<summary>More about files, appearance, and Windows integration</summary>
+
+Drop a file onto an open document to choose **Replace**, **Open in New Window**, or **Cancel**. If the file is already open, QuickOpenMD focuses its window and preserves your reading position.
+
+- **File size.** QuickOpenMD opens files up to 10 MiB. If a file grows beyond that limit, the viewer keeps the last readable version on screen with an out-of-date notice until the file fits again.
+- **Appearance.** Press `Ctrl+,` to choose **Light**, **Dark**, or **System**. Set fonts and sizes separately for **Interface**, **Body text**, and **Code**. The font list refreshes when you open settings. **Code** lists monospaced fonts only. For the other two, choose **Custom** to enter a font name. Changes save locally as you make them. **Reset appearance** restores the original fonts and light theme.
+- **Windows file associations.** Registration applies to your Windows account and requires no administrator rights. Choose **Settings → Remove File Associations** to unregister both extensions. To move the executable, close the viewer first, then launch it from its new location and register it again.
+
+</details>
+
+<details>
+<summary>How the project sidebar refreshes</summary>
+
+The sidebar expands the path to the open file and reads other folders as you expand them. It keeps its position when you switch files within the same project. Empty and Git-ignored folders remain visible. Ignored files keep their normal color, and Git metadata stays hidden.
+
+Linux uses one inotify watch for the project root and one per expanded folder. Collapsing a folder releases watches for the whole branch. Windows uses one recursive watch. Open folders update through native file notifications, including for Git-ignored files. If a watch is unavailable, the active sidebar checks that folder every four seconds.
+
+On Linux, the active sidebar checks Git every four seconds to update collapsed folder colors. Updates pause while the window is inactive and resume on focus.
+
+</details>
+
+## Development
+
+<details>
+<summary>Build, test, and release QuickOpenMD</summary>
 
 ## Build and test
 
@@ -114,6 +243,8 @@ QuickOpenMD follows [Semantic Versioning](https://semver.org/) from its initial 
 4. Check the [Release QuickOpenMD workflow](https://github.com/mcnilz/QuickOpenMD/actions/workflows/release.yml). Both build jobs must pass before the publication job publishes the GitHub Release. The publication job downloads both assets and verifies their checksums. Confirm that the release's **Assets** list includes the Windows x64 ZIP and Linux x64 `tar.gz` for the tag.
 
 Both archives include the executable, project license, third-party notices, and the required source archives. Source downloads retry HTTP 429 up to three times, starting with a five-second wait. They honor a longer `Retry-After` up to two minutes and verify each downloaded archive against the reviewed SHA-256 hash.
+
+</details>
 
 ## License
 

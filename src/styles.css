@@ -290,6 +290,10 @@ kbd {
 
 .markdown-body h1 { font: 400 clamp(1.94em, 5vw, 2.77em)/1.12 var(--prose-family, Georgia), serif; }
 .markdown-body > :first-child { margin-top: 0; }
+.markdown-body details { margin-bottom: 1.1rem; padding-left: 1rem; border-left: 2px solid var(--border); }
+.markdown-body summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.markdown-body details[open] > summary { margin-bottom: .65rem; }
+.markdown-body summary > :is(p, h1, h2, h3, h4, h5, h6) { display: inline; }
 .reader [data-change="new"] { --change-color: light-dark(#288449, #59c67e); }
 .reader [data-change="modified"] { --change-color: light-dark(#bf770c, #ecac51); }
 .reader { --deletion-color: light-dark(#c52d36, #ff717a); }
