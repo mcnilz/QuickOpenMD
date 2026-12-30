@@ -4,6 +4,7 @@ mod document_watcher;
 mod documents;
 mod external_browser;
 mod file_associations;
+mod fonts;
 mod mermaid_renderer;
 mod project_sidebar;
 mod viewer_window;
@@ -67,6 +68,7 @@ fn main() {
             go_back,
             resolve_drop,
             set_file_associations,
+            fonts::installed_fonts,
             mermaid_renderer::render_mermaid,
             mermaid_renderer::cancel_mermaid
         ])

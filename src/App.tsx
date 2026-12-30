@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
+import { SettingsDialog } from "./SettingsDialog";
 import { MarkdownDocument } from "./MarkdownDocument";
 import type { LinkDestination } from "./MarkdownDocument";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -21,7 +22,7 @@ export interface DocumentView {
 }
 
 export type DropChoice = "replace" | "newWindow" | "cancel";
-type FileAssociationAction = "register" | "remove";
+
 const linkWithPreview = ":is([data-link-preview], [data-external-url])";
 
 function readLinkPreview(target: EventTarget | null | undefined): string | undefined {
@@ -101,7 +102,6 @@ export function App() {
   const [linkPreview, setLinkPreview] = useState<string>();
   const [licenseNotices, setLicenseNotices] = useState<string>();
   const [canSetFileAssociations, setCanSetFileAssociations] = useState(false);
-  const [associationFeedback, setAssociationFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const reader = useRef<HTMLElement>(null);
   const contextMenu = useRef<HTMLDivElement>(null);
   const copyButton = useRef<HTMLButtonElement>(null);
@@ -109,12 +109,13 @@ export function App() {
   const contextSelection = useRef<{ document: DocumentView["document"]; markdown: string } | null>(null);
   const contextWebLink = useRef<{ documentId: number | undefined; url: string } | null>(null);
   const dropDialog = useRef<HTMLDialogElement>(null);
+  const settingsDialog = useRef<HTMLDialogElement>(null);
   const licensesDialog = useRef<HTMLDialogElement>(null);
   const cancelDrop = useRef<HTMLButtonElement>(null);
   const latestDocument = useRef<DocumentView["document"]>(null);
   const latestLinkRequest = useRef(0);
   const readingPosition = useRef<ReadingPosition | null>(null);
-  const hasOpenDialog = useCallback(() => Boolean(dropDialog.current?.open || licensesDialog.current?.open), []);
+  const hasOpenDialog = useCallback(() => Boolean(document.querySelector("dialog[open]")), []);
 
   useEffect(() => {
     const channel = new Channel<DocumentView>((next) => {
@@ -139,7 +140,6 @@ export function App() {
     if (hasOpenDialog()) return;
     contextMenu.current?.hidePopover();
     setConnectionError(null);
-    setAssociationFeedback(null);
     void invoke("choose_markdown").catch(() => {
       setConnectionError("Could not open the file picker.");
     });
@@ -190,25 +190,6 @@ export function App() {
       setConnectionError("Could not open the previous document.");
     });
   }, [documentId, hasOpenDialog]);
-
-  async function setFileAssociations(action: FileAssociationAction) {
-    contextMenu.current?.hidePopover();
-    setAssociationFeedback(null);
-    try {
-      await invoke("set_file_associations", { action });
-      setAssociationFeedback({
-        message: action === "register"
-          ? "QuickOpenMD is registered for .md and .markdown."
-          : "File associations for .md and .markdown were removed.",
-        error: false,
-      });
-    } catch (error) {
-      setAssociationFeedback({
-        message: typeof error === "string" ? error : "Could not change file associations.",
-        error: true,
-      });
-    }
-  }
 
   function resolveDrop(choice: DropChoice) {
     setDropError(false);
@@ -268,6 +249,12 @@ export function App() {
     }
   }
 
+  const showSettings = useCallback(() => {
+    if (hasOpenDialog()) return;
+    contextMenu.current?.hidePopover();
+    settingsDialog.current?.showModal();
+  }, [hasOpenDialog]);
+
   function showLicenses() {
     contextMenu.current?.hidePopover();
     licensesDialog.current?.showModal();
@@ -279,7 +266,7 @@ export function App() {
 
   useLayoutEffect(() => {
     function copySelection(event: ClipboardEvent) {
-      if (licensesDialog.current?.open) return;
+      if (hasOpenDialog()) return;
       event.preventDefault();
       const markdown = readSelectedMarkdown();
       if (markdown === undefined) return;
@@ -289,7 +276,7 @@ export function App() {
 
     window.addEventListener("copy", copySelection);
     return () => window.removeEventListener("copy", copySelection);
-  }, [readSelectedMarkdown]);
+  }, [readSelectedMarkdown, hasOpenDialog]);
 
   useLayoutEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
@@ -299,7 +286,11 @@ export function App() {
         if (!event.repeat) goBack();
         return;
       }
-      if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "o") {
+      if (!event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.key === ",") {
+        event.preventDefault();
+        if (!event.repeat) showSettings();
+      } else if (event.key.toLowerCase() === "o") {
         event.preventDefault();
         if (!event.repeat) chooseFile();
       }
@@ -320,7 +311,7 @@ export function App() {
       window.removeEventListener("mouseup", handleBackButton);
       window.removeEventListener("auxclick", handleBackButton, true);
     };
-  }, [chooseFile, goBack]);
+  }, [chooseFile, goBack, showSettings]);
 
   const error = connectionError ?? view?.error;
   const filename = currentDocument?.name;
@@ -334,6 +325,7 @@ export function App() {
     } else {
       contextMenu.current?.hidePopover();
       licensesDialog.current?.close();
+      settingsDialog.current?.close();
       dialog?.showModal();
       cancelDrop.current?.focus();
     }
@@ -371,9 +363,11 @@ export function App() {
         <button ref={browserButton} type="button" hidden onClick={() => void openInBrowser()}>
           Open in External Browser
         </button>
+        <hr className="selection-divider" />
         <button type="button" onClick={chooseFile} aria-keyshortcuts="Control+O">
           Open File <kbd aria-hidden="true">Ctrl+O</kbd>
         </button>
+        {documentId !== undefined && <hr />}
         {documentId !== undefined && (
           <button type="button" onClick={toggleProjectSidebar}>
             {projectSidebar ? "Hide Project Sidebar" : "Show Project Sidebar"}
@@ -388,25 +382,16 @@ export function App() {
             {showChanges ? "Hide Git Changes" : "Show Git Changes"}
           </button>
         )}
-        {canSetFileAssociations && (
-          <>
-            <button type="button" onClick={() => void setFileAssociations("register")}>Register File Associations</button>
-            <button type="button" onClick={() => void setFileAssociations("remove")}>Remove File Associations</button>
-          </>
-        )}
-        <button type="button" onClick={showLicenses}>Third-Party Licenses</button>
+        <hr />
+        <button type="button" onClick={showSettings} aria-keyshortcuts="Control+,">
+          Settings <kbd aria-hidden="true">Ctrl+,</kbd>
+        </button>
       </div>
 
       <div>
         {error && <div className="read-error" role="alert">{error}</div>}
         {view?.refreshWarning && <div className="read-error" role="alert">{view.refreshWarning}</div>}
         {copyError && <div className="read-error" role="alert">Could not copy the selection to the clipboard.</div>}
-        {associationFeedback && (
-          <div className={associationFeedback.error ? "read-error" : "association-status"}
-            role={associationFeedback.error ? "alert" : "status"}>
-            {associationFeedback.message}
-          </div>
-        )}
       </div>
 
       <div className="reading-area">
@@ -465,6 +450,8 @@ export function App() {
           <button type="button" ref={cancelDrop} onClick={() => resolveDrop("cancel")}>Cancel</button>
         </div>
       </dialog>
+
+      <SettingsDialog ref={settingsDialog} canSetFileAssociations={canSetFileAssociations} showLicenses={showLicenses} />
 
       <dialog ref={licensesDialog} className="licenses-dialog" aria-labelledby="licenses-title">
         <h2 id="licenses-title">Third-Party Licenses</h2>

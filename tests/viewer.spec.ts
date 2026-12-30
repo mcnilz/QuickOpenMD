@@ -68,6 +68,9 @@ async function serveViewer(
           let publish;
           const projects = new Map();
           mockIPC((command, args) => {
+            if (command === "installed_fonts") return {
+              all: ["Verdana", "Georgia", "Courier New", "Example Installed Font"], monospace: ["Courier New"],
+            };
             if (command === "subscribe_to_documents") {
               publish = (view) => args.channel.onmessage(view);
               publish({ document: null, error: null });
@@ -613,11 +616,12 @@ test("reveals linked directories in the lazy Project Sidebar", async ({ page }) 
   await expect(page.getByRole("heading", { name: "Project index" })).toBeVisible();
 });
 
-test("reads the packaged third-party licenses offline from the context menu", async ({ page }) => {
+test("reads the packaged third-party licenses offline from Settings", async ({ page }) => {
   const externalRequests = await serveViewer(page, []);
   await page.goto("/");
 
-  await selectContextMenuAction(page, "Third-Party Licenses");
+  await selectContextMenuAction(page, "Settings");
+  await page.getByRole("button", { name: "Third-Party Licenses" }).click();
   const dialog = page.getByRole("dialog", { name: "Third-Party Licenses" });
   const notices = dialog.getByRole("region", { name: "License notices and source code" });
   await expect(notices).toContainText("WebView2 Loader");
@@ -626,9 +630,11 @@ test("reads the packaged third-party licenses offline from the context menu", as
   );
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+  await page.keyboard.press("Escape");
 
   await page.getByRole("main").click({ position: { x: 20, y: 20 } });
   await page.keyboard.press("Shift+F10");
+  await page.getByRole("button", { name: "Settings" }).press("Enter");
   await page.getByRole("button", { name: "Third-Party Licenses" }).press("Enter");
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Close" }).click();
@@ -1042,14 +1048,15 @@ test("goes back to the same section when a preceding Mermaid diagram changes hei
   await expect.poll(sectionTop).toBeCloseTo(originalTop, 0);
 });
 
-test("registers and removes Markdown file associations from the context menu", async ({ page }) => {
+test("registers and removes Markdown file associations from Settings", async ({ page }) => {
   await serveViewer(page, [], ["register", "remove"]);
   await page.goto("/");
 
-  await selectContextMenuAction(page, "Register File Associations");
+  await selectContextMenuAction(page, "Settings");
+  await page.getByRole("button", { name: "Register File Associations" }).click();
   await expect(page.getByRole("status")).toHaveText("QuickOpenMD is registered for .md and .markdown.");
 
-  await selectContextMenuAction(page, "Remove File Associations");
+  await page.getByRole("button", { name: "Remove File Associations" }).click();
   await expect(page.getByRole("status")).toHaveText("File associations for .md and .markdown were removed.");
 });
 
@@ -1059,7 +1066,10 @@ test("can open files when file associations are unavailable", async ({ page }) =
   await page.goto("/");
 
   await page.getByRole("main").click({ button: "right" });
+  await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.getByRole("button", { name: /File Associations/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("main").click({ button: "right" });
   await page.getByRole("button", { name: "Open File" }).click();
   await expect(page.getByRole("heading", { name: "Sample content" })).toBeVisible();
 });
@@ -1707,4 +1717,86 @@ test("refreshes text and diagrams in place and resets the position on a new open
 
   await page.keyboard.press("Control+o");
   await expect.poll(position).toBe(0);
+});
+
+test("persists dark mode and independent font settings and resets them", async ({ page }) => {
+  const document = { id: 1, name: "Sample.md", text: "Text with `code`" };
+  await serveViewer(page, [{ document, error: null }]);
+  await page.goto("/");
+  await selectContextMenuAction(page, "Settings");
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByLabel("Dark").check();
+  for (const [label, family, size] of [
+    ["Interface", "Verdana", "18"],
+    ["Body text", "Georgia", "22"],
+    ["Code", "Courier New", "20"],
+  ]) {
+    const picker = dialog.getByLabel(label, { exact: true });
+    if (label === "Code") {
+      await expect(picker.locator("option")).toHaveText(["Default", "Courier New"]);
+    } else {
+      await expect(picker.locator("option")).toContainText(["Courier New", "Example Installed Font"]);
+    }
+    await picker.selectOption(family);
+    await dialog.getByLabel(label + " size").selectOption(size);
+  }
+  await expect(dialog).toHaveCSS("font-size", "18px");
+  await expect(dialog).toHaveCSS("font-family", /Verdana/);
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await selectContextMenuAction(page);
+  await expect(page.getByRole("main")).toHaveCSS("color-scheme", "dark");
+  await expect(page.locator("article p")).toHaveCSS("font-family", /Georgia/);
+  await expect(page.locator("article p")).toHaveCSS("font-size", "22px");
+  await expect(page.locator("article code")).toHaveCSS("font-family", /Courier New/);
+  await expect(page.locator("article code")).toHaveCSS("font-size", "20px");
+  await page.keyboard.press("Control+,");
+  await dialog.getByRole("button", { name: "Reset appearance" }).click();
+  await expect(dialog.getByLabel("Dark")).not.toBeChecked();
+  await expect(dialog.getByLabel("Interface", { exact: true })).toHaveValue("");
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(page.locator("article p")).not.toHaveCSS("font-size", "22px");
+});
+
+test("System follows live theme changes and preserves the previous dark mode choice", async ({ page }) => {
+  await serveViewer(page, []);
+  await page.goto("/");
+  await page.evaluate(() => {
+    const font = { family: "", size: 0 };
+    localStorage.setItem("quickopenmd.appearance", JSON.stringify({ dark: true, ui: font, prose: font, mono: font }));
+  });
+  await page.reload();
+  await selectContextMenuAction(page, "Settings");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Dark")).toBeChecked();
+  await dialog.getByLabel("System").check();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(dialog).toHaveCSS("color-scheme", "dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(dialog).not.toHaveCSS("color-scheme", "dark");
+  await page.reload();
+  await selectContextMenuAction(page, "Settings");
+  await expect(dialog.getByLabel("System")).toBeChecked();
+  await dialog.getByLabel("Light").check();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(dialog).not.toHaveCSS("color-scheme", "dark");
+});
+
+test("falls back to the default code font for a saved proportional family", async ({ page }) => {
+  await serveViewer(page, []);
+  await page.goto("/");
+  await page.evaluate(() => {
+    const font = { family: "", size: 0 };
+    localStorage.setItem("quickopenmd.appearance", JSON.stringify({
+      theme: "Light", ui: font, prose: font, mono: { family: "Verdana", size: 19 },
+    }));
+  });
+  await page.reload();
+  await selectContextMenuAction(page, "Settings");
+  const dialog = page.getByRole("dialog");
+  const code = dialog.getByLabel("Code", { exact: true });
+  await expect(code.locator("option")).toHaveText(["Default", "Courier New"]);
+  await expect(code).toHaveValue("");
+  await expect(dialog.locator("code")).not.toHaveCSS("font-family", /Verdana/);
+  await expect(dialog.locator("code")).toHaveCSS("font-size", "19px");
 });

@@ -68,6 +68,7 @@ try {
   const page = context.pages()[0] ?? await context.waitForEvent("page", { timeout: 10000 });
   page.setDefaultTimeout(10000);
   await page.getByRole("main").click({ button: "right", position: { x: 20, y: 20 } });
+  await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("button", { name: "Third-Party Licenses" }).click();
   const dialog = page.getByRole("dialog", { name: "Third-Party Licenses" });
   await dialog.waitFor({ state: "visible" });
