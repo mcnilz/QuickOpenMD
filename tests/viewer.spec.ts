@@ -1632,6 +1632,8 @@ test("uses the available window width while keeping the Mermaid zoom slider unde
   expect(initialWidth).toBeLessThan(readerWidth);
 
   const slider = page.getByRole("slider");
+  // Wait for ResizeObserver to update the fitted zoom after widening the viewport.
+  await expect(slider).toHaveValue("100");
   await slider.focus();
   const start = (await slider.boundingBox())!;
   await page.keyboard.press("ArrowRight");
